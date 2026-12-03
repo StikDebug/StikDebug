@@ -238,6 +238,9 @@ struct ConsoleLogsView: View {
                         proxy.scrollTo(lastLog.id, anchor: .bottom)
                     }
                 }
+                .onChange(of: syslogSearchText, initial: true) { _, text in
+                    systemLogStream.filterQuery = text.lowercased()
+                }
                 .onAppear {
                     if selectedConsoleTab == .syslog && !systemLogStream.isStreaming {
                         systemLogStream.start()
