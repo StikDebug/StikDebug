@@ -30,6 +30,7 @@ To download a script, select its link below, then select **Download raw file** o
 | [MeloCafé](https://github.com/stossy11/MeloCafe) | [universal.js](StikDebug/Scripts/universal.js) |
 | [MeloNX](https://starforgejo.dev/projects/MeloNX) | [universal.js](StikDebug/Scripts/universal.js) |
 | [RPCS3](https://github.com/XITRIX/RPCS3-iOS-Releases) | [universal.js](StikDebug/Scripts/universal.js) |
+| [Swipterm](https://github.com/swipt-automation/Swipterm) | [universal.js](StikDebug/Scripts/universal.js) |
 | [UTM](https://github.com/utmapp/UTM) | [legacy.js](StikDebug/Scripts/legacy.js) |
 | [Utsuro](https://github.com/Leviidev/Utsuro) | [universal.js](StikDebug/Scripts/universal.js) |
 | [XeniOS](https://github.com/xenios-jp/XeniOS) | [universal.js](StikDebug/Scripts/universal.js) |

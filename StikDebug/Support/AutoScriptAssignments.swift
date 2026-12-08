@@ -27,7 +27,8 @@ extension ScriptStore {
                 "AetherPS4",
                 "Husk",
                 "Utsuro",
-                "Henge"
+                "Henge",
+                "Swipterm"
             ],
             resource: ScriptResource(resourceName: "universal", fileName: "universal.js")
         ),
