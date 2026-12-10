@@ -8,10 +8,15 @@ final class LocationSimulationSession: ObservableObject {
     @Published private(set) var isActive = false
     @Published private(set) var coordinate: CLLocationCoordinate2D?
     @Published private(set) var routeCoordinates: [CLLocationCoordinate2D]?
+    @Published private(set) var hasReachedRouteDestination = false
+    private(set) var routeTravelMode: RouteTravelMode = .driving
+    private(set) var routeSegmentSpeeds: [CLLocationSpeed]?
     private var resendTimer: Timer?
     private var routeID: UUID?
     private var resumeRoute: CheckedContinuation<Bool, Never>?
     private var isPaused = false
+    private var routeProgress = 0.0
+    private var routeMetrics: KeepAliveActivityAttributes.RouteMetrics?
     private var activity: KeepAliveLiveActivity.Session?
     private var lastRouteActivityUpdate = ContinuousClock.now
 
@@ -20,13 +25,14 @@ final class LocationSimulationSession: ObservableObject {
     private func start(at coordinate: CLLocationCoordinate2D, work: KeepAliveLiveActivity.Work) {
         self.coordinate = coordinate
         isPaused = false
-        let detail = coordinateLabel(coordinate)
-        let destination = routeCoordinates?.last.map(coordinateLabel)
+        let detail = work == .location ? String(localized: "Holding a fixed position") : nil
+        let progress = work == .route ? routeProgress : nil
         if isActive {
-            KeepAliveLiveActivity.update(activity, work: work, detail: detail, destination: destination, isPaused: false)
+            KeepAliveLiveActivity.update(activity, work: work, detail: detail, isPaused: false,
+                                         routeProgress: progress, routeMetrics: routeMetrics)
         } else {
             isActive = true
-            activity = KeepAliveLiveActivity.start(work, detail: detail, destination: destination)
+            activity = KeepAliveLiveActivity.start(work, detail: detail, routeProgress: progress, routeMetrics: routeMetrics)
             BackgroundAudioManager.shared.requestStart()
             BackgroundLocationManager.shared.requestStart()
         }
@@ -34,15 +40,35 @@ final class LocationSimulationSession: ObservableObject {
 
     func startResending(at coordinate: CLLocationCoordinate2D, _ operation: @escaping () -> Void) {
         start(at: coordinate, work: .location)
+        repeatLocationUpdate(operation)
+    }
+
+    func holdRouteDestination(at coordinate: CLLocationCoordinate2D, _ operation: @escaping () -> Void) {
+        routeID = nil
+        self.coordinate = coordinate
+        hasReachedRouteDestination = true
+        routeProgress = 1
+        isPaused = false
+        updateRouteActivity()
+        repeatLocationUpdate(operation)
+    }
+
+    private func repeatLocationUpdate(_ operation: @escaping () -> Void) {
         resendTimer?.invalidate()
         let timer = Timer(timeInterval: 4, repeats: true) { _ in operation() }
         RunLoop.main.add(timer, forMode: .common)
         resendTimer = timer
     }
 
-    func startRoute(at coordinate: CLLocationCoordinate2D, coordinates: [CLLocationCoordinate2D]) -> UUID {
+    func startRoute(at coordinate: CLLocationCoordinate2D, coordinates: [CLLocationCoordinate2D],
+                    travelMode: RouteTravelMode, segmentSpeeds: [CLLocationSpeed]?,
+                    distance: CLLocationDistance, duration: TimeInterval) -> UUID {
         let routeID = UUID()
         self.routeID = routeID
+        routeTravelMode = travelMode
+        routeSegmentSpeeds = segmentSpeeds
+        routeMetrics = .init(distance: distance, duration: duration)
+        routeProgress = 0
         routeCoordinates = coordinates
         lastRouteActivityUpdate = .now
         start(at: coordinate, work: .route)
@@ -56,6 +82,11 @@ final class LocationSimulationSession: ObservableObject {
     func clearRoute() {
         routeID = nil
         routeCoordinates = nil
+        routeSegmentSpeeds = nil
+        hasReachedRouteDestination = false
+        routeProgress = 0
+        isPaused = false
+        routeMetrics = nil
         resumeRoute?.resume(returning: false)
         resumeRoute = nil
     }
@@ -74,16 +105,13 @@ final class LocationSimulationSession: ObservableObject {
 
     @MainActor
     func setPaused(_ paused: Bool, activityID: String) {
-        guard routeID != nil, activity?.id == activityID, isPaused != paused,
-              let coordinate else { return }
+        guard routeID != nil, activity?.id == activityID, isPaused != paused else { return }
         isPaused = paused
         if !paused {
             resumeRoute?.resume(returning: true)
             resumeRoute = nil
         }
-        let destination = routeCoordinates?.last.map(coordinateLabel)
-        KeepAliveLiveActivity.update(activity, work: .route,
-                                     detail: coordinateLabel(coordinate), destination: destination, isPaused: paused)
+        updateRouteActivity()
     }
 
     @MainActor
@@ -102,18 +130,19 @@ final class LocationSimulationSession: ObservableObject {
         }
     }
 
-    func updateCoordinate(_ coordinate: CLLocationCoordinate2D) {
+    func updateCoordinate(_ coordinate: CLLocationCoordinate2D, progress: Double) {
         self.coordinate = coordinate
+        routeProgress = progress
         let now = ContinuousClock.now
-        guard activity != nil, let destination = routeCoordinates?.last,
+        guard activity != nil,
               lastRouteActivityUpdate.duration(to: now) >= .seconds(5) else { return }
         lastRouteActivityUpdate = now
-        KeepAliveLiveActivity.update(activity, work: .route, detail: coordinateLabel(coordinate),
-                                     destination: coordinateLabel(destination), isPaused: isPaused)
+        updateRouteActivity()
     }
 
-    private func coordinateLabel(_ coordinate: CLLocationCoordinate2D) -> String {
-        String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
+    private func updateRouteActivity() {
+        KeepAliveLiveActivity.update(activity, work: .route, isPaused: isPaused,
+                                     routeProgress: routeProgress, routeMetrics: routeMetrics)
     }
 
     func stop() {

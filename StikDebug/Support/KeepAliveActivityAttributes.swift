@@ -81,11 +81,17 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
         }
     }
 
+    struct RouteMetrics: Codable, Hashable {
+        let distance: Double
+        let duration: TimeInterval
+    }
+
     struct ContentState: Codable, Hashable {
         let work: Work
         let code: String?
         var detail: String? = nil
-        var destination: String? = nil
         var isPaused: Bool? = nil
+        var routeProgress: Double? = nil
+        var routeMetrics: RouteMetrics? = nil
     }
 }

@@ -61,15 +61,18 @@ enum KeepAliveLiveActivity {
         KeepAliveMethod.current == .liveActivities && isAvailable
     }
 
-    static func start(_ work: Work, detail: String? = nil, destination: String? = nil) -> Session? {
+    static func start(_ work: Work, detail: String? = nil, routeProgress: Double? = nil,
+                      routeMetrics: KeepAliveActivityAttributes.RouteMetrics? = nil) -> Session? {
         guard isEnabled else { return nil }
 
-        return Session(content: content(for: work, detail: detail, destination: destination))
+        return Session(content: content(for: work, detail: detail, routeProgress: routeProgress, routeMetrics: routeMetrics))
     }
 
-    static func update(_ activity: Session?, work: Work, detail: String? = nil, destination: String? = nil, isPaused: Bool? = nil) {
+    static func update(_ activity: Session?, work: Work, detail: String? = nil, isPaused: Bool? = nil,
+                       routeProgress: Double? = nil, routeMetrics: KeepAliveActivityAttributes.RouteMetrics? = nil) {
         guard let session = activity else { return }
-        let content = content(for: work, detail: detail, destination: destination, isPaused: isPaused)
+        let content = content(for: work, detail: detail, isPaused: isPaused,
+                              routeProgress: routeProgress, routeMetrics: routeMetrics)
         session.content = content
         guard let activity = session.activity else { return }
         let timestamp = Date.now
@@ -102,9 +105,12 @@ enum KeepAliveLiveActivity {
         }
     }
 
-    private static func content(for work: Work, detail: String? = nil, destination: String? = nil, isPaused: Bool? = nil) -> ActivityContent<KeepAliveActivityAttributes.ContentState> {
+    private static func content(for work: Work, detail: String? = nil, isPaused: Bool? = nil,
+                                routeProgress: Double? = nil,
+                                routeMetrics: KeepAliveActivityAttributes.RouteMetrics? = nil) -> ActivityContent<KeepAliveActivityAttributes.ContentState> {
         ActivityContent(
-            state: .init(work: work, code: nil, detail: detail, destination: destination, isPaused: isPaused),
+            state: .init(work: work, code: nil, detail: detail, isPaused: isPaused,
+                         routeProgress: routeProgress, routeMetrics: routeMetrics),
             staleDate: work == .pairing ? .now.addingTimeInterval(300) : nil,
             relevanceScore: work.isDebugging ? 1 : 0
         )

@@ -18,10 +18,6 @@ private struct CoordinateSnapshot: Equatable {
         latitude = coordinate.latitude
         longitude = coordinate.longitude
     }
-
-    var coordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
 }
 
 private struct RouteSearchSelection {
@@ -29,9 +25,47 @@ private struct RouteSearchSelection {
     let coordinate: CLLocationCoordinate2D
 }
 
-private enum RouteSearchField {
-    case start
-    case end
+private enum LocationSearchField: Hashable {
+    case pin, start, end
+}
+
+enum RouteTravelMode: String, Codable, CaseIterable {
+    case driving, walking, running, cycling
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .driving: return "Driving"
+        case .walking: return "Walking"
+        case .running: return "Running"
+        case .cycling: return "Cycling"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .driving: return "car.fill"
+        case .walking: return "figure.walk"
+        case .running: return "figure.run"
+        case .cycling: return "bicycle"
+        }
+    }
+
+    var transportType: MKDirectionsTransportType {
+        switch self {
+        case .driving: return .automobile
+        case .walking, .running: return .walking
+        case .cycling: return .cycling
+        }
+    }
+
+    var fixedSpeed: CLLocationSpeed? {
+        switch self {
+        case .driving: return nil
+        case .walking: return 3 * 0.44704
+        case .running: return 6 * 0.44704
+        case .cycling: return 13 * 0.44704
+        }
+    }
 }
 
 private struct RouteSimulationPlan {
@@ -50,6 +84,7 @@ private enum RouteSimulationDefaults {
 private struct RoutePlaybackSample {
     let coordinate: CLLocationCoordinate2D
     let delayFromPrevious: TimeInterval
+    let distanceAlongRoute: CLLocationDistance
 }
 
 private struct OpenStreetMapWay {
@@ -62,6 +97,7 @@ private enum OpenStreetMapSpeedLimitService {
     static let copyrightURL = URL(string: "https://www.openstreetmap.org/copyright")!
     static let boundingBoxPaddingDegrees = 0.0015
     static let nearestWayThreshold: CLLocationDistance = 40
+    static let maximumProximityPoints = 48
 }
 
 private struct OverpassResponse: Decodable {
@@ -207,35 +243,41 @@ private func speedLimitMetersPerSecond(from tags: [String: String]) -> CLLocatio
 
 private func overpassQuery(for coordinates: [CLLocationCoordinate2D]) -> String? {
     guard let first = coordinates.first else { return nil }
+    let locale = Locale(identifier: "en_US_POSIX")
+    let filter: String
 
-    var minLatitude = first.latitude
-    var maxLatitude = first.latitude
-    var minLongitude = first.longitude
-    var maxLongitude = first.longitude
+    if coordinates.count <= OpenStreetMapSpeedLimitService.maximumProximityPoints {
+        let route = coordinates.map {
+            String(format: "%.6f,%.6f", locale: locale, $0.latitude, $0.longitude)
+        }.joined(separator: ",")
+        filter = "around:\(Int(OpenStreetMapSpeedLimitService.nearestWayThreshold) + 10),\(route)"
+    } else {
+        var minLatitude = first.latitude
+        var maxLatitude = first.latitude
+        var minLongitude = first.longitude
+        var maxLongitude = first.longitude
 
-    for coordinate in coordinates.dropFirst() {
-        minLatitude = min(minLatitude, coordinate.latitude)
-        maxLatitude = max(maxLatitude, coordinate.latitude)
-        minLongitude = min(minLongitude, coordinate.longitude)
-        maxLongitude = max(maxLongitude, coordinate.longitude)
+        for coordinate in coordinates.dropFirst() {
+            minLatitude = min(minLatitude, coordinate.latitude)
+            maxLatitude = max(maxLatitude, coordinate.latitude)
+            minLongitude = min(minLongitude, coordinate.longitude)
+            maxLongitude = max(maxLongitude, coordinate.longitude)
+        }
+
+        let padding = OpenStreetMapSpeedLimitService.boundingBoxPaddingDegrees
+        filter = String(format: "%.6f,%.6f,%.6f,%.6f", locale: locale,
+                        minLatitude - padding, minLongitude - padding,
+                        maxLatitude + padding, maxLongitude + padding)
     }
-
-    let padding = OpenStreetMapSpeedLimitService.boundingBoxPaddingDegrees
-    let south = minLatitude - padding
-    let west = minLongitude - padding
-    let north = maxLatitude + padding
-    let east = maxLongitude + padding
-
-    let bbox = String(format: "%.6f,%.6f,%.6f,%.6f", south, west, north, east)
 
     return """
     [out:json][timeout:20];
     (
-      way(\(bbox))[highway][maxspeed];
-      way(\(bbox))[highway]["maxspeed:forward"];
-      way(\(bbox))[highway]["maxspeed:backward"];
+      way(\(filter))[highway][maxspeed];
+      way(\(filter))[highway]["maxspeed:forward"];
+      way(\(filter))[highway]["maxspeed:backward"];
     );
-    out tags geom;
+    out geom;
     """
 }
 
@@ -307,16 +349,20 @@ private func buildPlaybackSamples(
     from displayCoordinates: [CLLocationCoordinate2D],
     speedWays: [OpenStreetMapWay],
     fallbackSpeedMetersPerSecond: CLLocationSpeed,
+    savedSegmentSpeeds: [CLLocationSpeed]?,
     onProgress: @Sendable (Int) async -> Void
-) async -> [RoutePlaybackSample] {
-    guard let firstCoordinate = displayCoordinates.first else { return [] }
+) async -> (samples: [RoutePlaybackSample], segmentSpeeds: [CLLocationSpeed]?) {
+    guard let firstCoordinate = displayCoordinates.first else { return ([], nil) }
 
-    var samples = [RoutePlaybackSample(coordinate: firstCoordinate, delayFromPrevious: 0)]
+    var samples = [RoutePlaybackSample(coordinate: firstCoordinate, delayFromPrevious: 0, distanceAlongRoute: 0)]
     let segmentCount = displayCoordinates.count - 1
     var lastReportedPercent = -1
+    var distanceBeforeSegment = 0.0
+    var segmentSpeeds: [CLLocationSpeed] = []
+    var matchedRoadSpeed = savedSegmentSpeeds != nil
 
     for (index, (start, end)) in zip(displayCoordinates, displayCoordinates.dropFirst()).enumerated() {
-        guard !Task.isCancelled else { return [] }
+        guard !Task.isCancelled else { return ([], nil) }
         let percent = index * 100 / segmentCount
         if percent != lastReportedPercent {
             lastReportedPercent = percent
@@ -324,41 +370,52 @@ private func buildPlaybackSamples(
         }
         let segmentDistance = CLLocation(latitude: start.latitude, longitude: start.longitude)
             .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
+        let roadSpeed = savedSegmentSpeeds?[index] ?? nearestSpeedLimit(forSegmentFrom: start, to: end, using: speedWays)
+        matchedRoadSpeed = matchedRoadSpeed || roadSpeed != nil
+        let clampedSpeed = max(roadSpeed ?? fallbackSpeedMetersPerSecond, RouteSimulationDefaults.minimumSpeedMetersPerSecond)
+        segmentSpeeds.append(clampedSpeed)
         guard segmentDistance > 0 else { continue }
-
-        let speedLimit = nearestSpeedLimit(forSegmentFrom: start, to: end, using: speedWays) ?? fallbackSpeedMetersPerSecond
-        let clampedSpeed = max(speedLimit, RouteSimulationDefaults.minimumSpeedMetersPerSecond)
         let segmentTravelTime = segmentDistance / clampedSpeed
         let segmentStepCount = max(1, Int(ceil(segmentTravelTime / RouteSimulationDefaults.playbackTickInterval)))
         let stepDelay = segmentTravelTime / Double(segmentStepCount)
 
         for index in 1...segmentStepCount {
+            let fraction = Double(index) / Double(segmentStepCount)
             let coordinate = interpolateCoordinate(
                 from: start,
                 to: end,
-                fraction: Double(index) / Double(segmentStepCount)
+                fraction: fraction
             )
             if samples.last.map({ CoordinateSnapshot($0.coordinate) }) != CoordinateSnapshot(coordinate) {
-                samples.append(RoutePlaybackSample(coordinate: coordinate, delayFromPrevious: stepDelay))
+                samples.append(RoutePlaybackSample(
+                    coordinate: coordinate,
+                    delayFromPrevious: stepDelay,
+                    distanceAlongRoute: distanceBeforeSegment + segmentDistance * fraction
+                ))
             }
         }
+        distanceBeforeSegment += segmentDistance
     }
 
     await onProgress(100)
-    return samples
+    return (samples, matchedRoadSpeed ? segmentSpeeds : nil)
 }
 
 private func prefetchRoutePlaybackSamples(
     displayCoordinates: [CLLocationCoordinate2D],
     fallbackSpeedMetersPerSecond: CLLocationSpeed,
+    fetchRoadSpeeds: Bool,
+    savedSegmentSpeeds: [CLLocationSpeed]?,
     onProgress: @Sendable (Int) async -> Void
-) async -> [RoutePlaybackSample] {
-    let speedWays = (try? await fetchOpenStreetMapWays(for: displayCoordinates)) ?? []
-    guard !Task.isCancelled else { return [] }
+) async -> (samples: [RoutePlaybackSample], segmentSpeeds: [CLLocationSpeed]?) {
+    let speedWays = fetchRoadSpeeds && savedSegmentSpeeds == nil
+        ? (try? await fetchOpenStreetMapWays(for: displayCoordinates)) ?? [] : []
+    guard !Task.isCancelled else { return ([], nil) }
     return await buildPlaybackSamples(
         from: displayCoordinates,
         speedWays: speedWays,
         fallbackSpeedMetersPerSecond: fallbackSpeedMetersPerSecond,
+        savedSegmentSpeeds: savedSegmentSpeeds,
         onProgress: onProgress
     )
 }
@@ -693,11 +750,40 @@ private enum CoordinateImportParser {
 
 // MARK: - Bookmark Model
 
-struct LocationBookmark: Identifiable, Codable {
+private struct LocationBookmark: Identifiable, Codable {
+    struct Point: Codable {
+        let latitude: Double
+        let longitude: Double
+
+        init(_ coordinate: CLLocationCoordinate2D) {
+            latitude = coordinate.latitude
+            longitude = coordinate.longitude
+        }
+
+        var coordinate: CLLocationCoordinate2D {
+            CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+    }
+
+    struct Route: Codable {
+        let startTitle: String
+        let destinationTitle: String
+        let destination: Point
+        let travelMode: RouteTravelMode
+        let importedTrack: [Point]?
+        var drivingRoute: DrivingRoute? = nil
+    }
+
+    struct DrivingRoute: Codable {
+        let track: [Point]
+        let segmentSpeeds: [CLLocationSpeed]
+    }
+
     var id: UUID = UUID()
     var name: String
     var latitude: Double
     var longitude: Double
+    var route: Route? = nil
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -708,8 +794,12 @@ struct LocationBookmark: Identifiable, Codable {
 
 @MainActor
 final class LocationSearchCompleter: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
-    @Published var results: [MKLocalSearchCompletion] = []
+    @Published private(set) var results: [MKLocalSearchCompletion] = []
+    @Published private(set) var completedQuery: String?
     private let completer = MKLocalSearchCompleter()
+    private(set) var query = ""
+
+    var isSearching: Bool { !query.isEmpty && completedQuery != query }
 
     override init() {
         super.init()
@@ -718,21 +808,31 @@ final class LocationSearchCompleter: NSObject, ObservableObject, MKLocalSearchCo
     }
 
     func update(query: String) {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            results = []
-            completer.queryFragment = ""
-            return
-        }
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self.query != query else { return }
+        self.query = query
+        results = []
+        completedQuery = nil
         completer.queryFragment = query
     }
 
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        let query = completer.queryFragment
         let results = completer.results
-        Task { @MainActor in self.results = results }
+        Task { @MainActor in
+            guard !query.isEmpty, self.query == query else { return }
+            self.results = results
+            self.completedQuery = query
+        }
     }
 
     nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
-        Task { @MainActor in self.results = [] }
+        let query = completer.queryFragment
+        Task { @MainActor in
+            guard !query.isEmpty, self.query == query else { return }
+            self.results = []
+            self.completedQuery = query
+        }
     }
 }
 
@@ -762,14 +862,25 @@ struct LocationSimulationView: View {
     @State private var alertMessage = ""
 
     @State private var searchText = ""
-    @StateObject private var searchCompleter = LocationSearchCompleter()
+    @State private var startSearchText = ""
+    @State private var destinationSearchText = ""
+    @FocusState private var focusedSearchField: LocationSearchField?
+    @State private var searchRequests: [LocationSearchField: UUID] = [:]
+    @State private var pendingSearchSubmission: (field: LocationSearchField, query: String)?
+    @StateObject private var pinSearchCompleter = LocationSearchCompleter()
+    @StateObject private var startSearchCompleter = LocationSearchCompleter()
+    @StateObject private var destinationSearchCompleter = LocationSearchCompleter()
     @State private var showCoordinateImporter = false
-    @State private var showRouteSearch = false
+    @State private var isRouteMode = false
+    @State private var travelMode: RouteTravelMode = .driving
+    @State private var importedTrack: [CLLocationCoordinate2D]?
     @State private var routeStartSelection: RouteSearchSelection?
     @State private var routeEndSelection: RouteSearchSelection?
     @State private var routePlan: RouteSimulationPlan?
     @State private var routePolyline: MKPolyline?
     @State private var routePlaybackSamples: [RoutePlaybackSample] = []
+    @State private var routeSegmentSpeeds: [CLLocationSpeed]?
+    @State private var savedDrivingRoute: LocationBookmark.DrivingRoute?
     @State private var routePlaybackCoordinate: CLLocationCoordinate2D?
     @State private var simulatedCoordinate: CLLocationCoordinate2D?
     @State private var routeRequestID = UUID()
@@ -816,16 +927,6 @@ struct LocationSimulationView: View {
         routePlaybackTask != nil || simulationSession.routeCoordinates != nil
     }
 
-    private var hasRouteContext: Bool {
-        routeStartSelection != nil ||
-        routeEndSelection != nil ||
-        routePlan != nil ||
-        isLoadingRoute ||
-        isPrefetchingRouteSpeeds ||
-        routePlaybackCoordinate != nil ||
-        simulationSession.routeCoordinates != nil
-    }
-
     private var displayedRouteCoordinate: CLLocationCoordinate2D? {
         simulationSession.routeCoordinates == nil ? routePlaybackCoordinate : simulationSession.coordinate
     }
@@ -844,6 +945,9 @@ struct LocationSimulationView: View {
     }
 
     private var routeStatusText: String {
+        if simulationSession.hasReachedRouteDestination {
+            return "Destination reached. Holding location."
+        }
         if simulationSession.routeCoordinates != nil {
             return "Route simulation active."
         }
@@ -851,19 +955,20 @@ struct LocationSimulationView: View {
             return "Calculating route…"
         }
         if isPrefetchingRouteSpeeds {
+            let isFetchingRoadSpeeds = travelMode == .driving && savedDrivingRoute == nil
             if let percent = routeSpeedPrefetchPercent {
                 let progress = (Double(percent) / 100).formatted(.percent.precision(.fractionLength(0)))
-                return "Matching road speeds… \(progress)"
+                return isFetchingRoadSpeeds ? "Matching road speeds… \(progress)" : "Preparing route… \(progress)"
             }
-            return "Prefetching road speeds…"
+            return isFetchingRoadSpeeds ? "Prefetching road speeds…" : "Preparing route…"
         }
         if routePlan != nil {
             return "Route ready."
         }
-        if routeStartSelection != nil || routeEndSelection != nil {
-            return "Pick both route endpoints to build the drive."
+        if searchRequests[.start] != nil || searchRequests[.end] != nil {
+            return "Finding locations…"
         }
-        return "Plan a route from the toolbar."
+        return "Choose a start and destination."
     }
 
     private var routeAttributionLink: some View {
@@ -875,44 +980,104 @@ struct LocationSimulationView: View {
         .foregroundStyle(.secondary)
     }
 
-    private var searchResultsListBase: some View {
-        List(searchCompleter.results.prefix(5), id: \.self) { result in
-            Button {
-                selectSearchResult(result)
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(result.title)
-                        .font(.subheadline)
-                    if !result.subtitle.isEmpty {
-                        Text(result.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+    private var locationPicker: some View {
+        VStack(spacing: 8) {
+            if isRouteMode {
+                HStack(spacing: 10) {
+                    searchField("Start", icon: "circle.fill", color: .green, field: .start, text: $startSearchText)
+                    Button(action: swapRouteEndpoints) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .frame(width: 44, height: 44)
                     }
+                    .frame(width: 44)
+                    .accessibilityLabel("Swap start and destination")
+                    .disabled(startSearchText.isEmpty && destinationSearchText.isEmpty)
+                }
+                HStack(spacing: 10) {
+                    searchField("Destination", icon: "flag.checkered", color: .red, field: .end, text: $destinationSearchText)
+                    Menu {
+                        Picker("Travel mode", selection: Binding(get: { travelMode }, set: { mode in
+                            guard travelMode != mode else { return }
+                            travelMode = mode
+                            refreshRoute()
+                        })) {
+                            ForEach(RouteTravelMode.allCases, id: \.self) { mode in
+                                Label(mode.title, systemImage: mode.icon).tag(mode)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: travelMode.icon)
+                            .frame(width: 44, height: 44)
+                    }
+                    .frame(width: 44)
+                    .accessibilityLabel("Travel mode")
+                    .accessibilityValue(Text(travelMode.title))
+                }
+            } else {
+                searchField("Search location…", icon: "mappin", color: .red, field: .pin, text: $searchText)
+            }
+
+            if !showBookmarks, let field = focusedSearchField, let completer = activeSearchCompleter,
+               !completer.results.isEmpty,
+               completer.query == searchQuery(for: field).trimmingCharacters(in: .whitespacesAndNewlines) {
+                searchResultsList(completer.results, for: field)
+            }
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .disabled(isBusy || isRouteRunning)
+    }
+
+    private func searchField(_ title: LocalizedStringKey, icon: String, color: Color,
+                             field: LocationSearchField, text: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            TextField(title, text: Binding(get: { text.wrappedValue }, set: { value in
+                guard text.wrappedValue != value else { return }
+                text.wrappedValue = value
+                updateSearch(value, for: field)
+            }))
+            .autocorrectionDisabled()
+            .focused($focusedSearchField, equals: field)
+            .submitLabel(.search)
+            .onSubmit { submitSearch(field) }
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 38)
+        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func searchResultsList(_ results: [MKLocalSearchCompletion], for field: LocationSearchField) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(results, id: \.self) { result in
+                    Button {
+                        selectSearchResult(result, field: field)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(result.title).font(.subheadline)
+                            if !result.subtitle.isEmpty {
+                                Text(result.subtitle).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
                 }
             }
         }
-        .listStyle(.plain)
-        .frame(maxHeight: 350)
-        .scrollDisabled(true)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-    }
-
-    @ViewBuilder
-    private var searchResultsList: some View {
-        if #available(iOS 26, *) {
-            searchResultsListBase
-                .glassEffect(in: .rect(cornerRadius: 12))
-        } else {
-            searchResultsListBase
-        }
+        .frame(height: CGFloat(min(results.count, 4)) * 49)
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             MapReader { proxy in
                 Map(position: $position) {
-                    if hasRouteContext {
+                    if isRouteMode {
                         if let routePolyline {
                             MapPolyline(routePolyline)
                                 .stroke(.blue.opacity(0.8), lineWidth: 5)
@@ -937,31 +1102,16 @@ struct LocationSimulationView: View {
                 .mapStyle(.standard(elevation: .realistic))
                 .onTapGesture { point in
                     if let loc = proxy.convert(point, from: .local) {
-                        applySelection(loc)
+                        selectMapPoint(loc)
                     }
                 }
                 .mapControls {
                     MapCompass()
                 }
             }
-                .ignoresSafeArea()
-                .onChange(of: coordinate.map(CoordinateSnapshot.init)) { _, new in
-                    if let new {
-                        position = .region(
-                            MKCoordinateRegion(
-                                center: new.coordinate,
-                                latitudinalMeters: 1000,
-                                longitudinalMeters: 1000
-                            )
-                        )
-                    }
-                }
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                if !searchCompleter.results.isEmpty {
-                    searchResultsList
-                }
-
                 Spacer()
 
                 VStack(spacing: 12) {
@@ -970,33 +1120,41 @@ struct LocationSimulationView: View {
                             .font(.footnote)
                     }
 
-                    if hasRouteContext {
+                    if isRouteMode {
                         routeControls
                     } else {
                         pinControls
                     }
                 }
-                .padding(.bottom, 24)
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal, 16)
-                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
         }
         .safeAreaInset(edge: .top) {
-            if locationConnectionNotice != nil || !isDeviceConnected || showConnectedStatus || tunnel.connectionNotice != nil {
-                Group {
-                    if let notice = locationConnectionNotice {
-                        Label(notice, systemImage: "airplane")
-                            .font(.subheadline)
-                            .foregroundStyle(.green)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        DeviceConnectionStatusView(errorMessage: connectionErrorMessage)
+            VStack(spacing: 8) {
+                if locationConnectionNotice != nil || !isDeviceConnected || showConnectedStatus || tunnel.connectionNotice != nil {
+                    Group {
+                        if let notice = locationConnectionNotice {
+                            Label(notice, systemImage: "airplane")
+                                .font(.subheadline)
+                                .foregroundStyle(.green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            DeviceConnectionStatusView(errorMessage: connectionErrorMessage)
+                        }
                     }
-                }
                     .padding(12)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal)
+                }
+                locationPicker
+                if showBookmarks {
+                    bookmarkPicker
+                }
             }
+            .padding(.horizontal)
+            .padding(.top, 4)
         }
         .task(id: isDeviceConnected) {
             showConnectedStatus = true
@@ -1026,16 +1184,17 @@ struct LocationSimulationView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarLeading) {
                 Button {
-                    showBookmarks = true
+                    focusedSearchField = nil
+                    showBookmarks.toggle()
                 } label: {
-                    Image(systemName: "bookmark.fill")
+                    Image(systemName: showBookmarks ? "bookmark.fill" : "bookmark")
                 }
+                .accessibilityLabel(showBookmarks ? "Hide bookmarks" : "Show bookmarks")
 
-                Button {
-                    showRouteSearch = true
-                } label: {
-                    Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
+                Button(action: toggleRouteMode) {
+                    Image(systemName: isRouteMode ? "mappin" : "point.topleft.down.curvedto.point.bottomright.up")
                 }
+                .accessibilityLabel(isRouteMode ? "Switch to a single location" : "Switch to a route")
                 .disabled(isBusy || isRouteRunning)
 
                 Button {
@@ -1045,18 +1204,6 @@ struct LocationSimulationView: View {
                 }
                 .disabled(isBusy || isRouteRunning || isImportingCoordinates)
                 .accessibilityLabel("Import Coordinates")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                TextField("Search location...", text: $searchText)
-                    .padding(.leading, 6)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .onChange(of: searchText) { _, newValue in
-                        searchCompleter.update(query: newValue)
-                    }
-                    .onSubmit {
-                        applyCoordinatesFromSearchText()
-                    }
             }
         }
         .alert(alertTitle, isPresented: $showAlert) {
@@ -1069,26 +1216,25 @@ struct LocationSimulationView: View {
             Button("Save") { addBookmark() }
             Button("Cancel", role: .cancel) { newBookmarkName = "" }
         } message: {
-            Text("Enter a name for this location.")
+            Text(isRouteMode ? "Enter a name for this route." : "Enter a name for this location.")
         }
-        .sheet(isPresented: $showBookmarks) {
-            BookmarksView(bookmarks: $bookmarks) { bookmark in
-                applySelection(bookmark.coordinate)
+        .onChange(of: focusedSearchField) { _, field in
+            if pendingSearchSubmission?.field != field {
+                pendingSearchSubmission = nil
+            }
+            if let field {
                 showBookmarks = false
-            } onDelete: { offsets in
-                bookmarks.remove(atOffsets: offsets)
-                saveBookmarks()
+                let query = searchQuery(for: field)
+                if query.trimmingCharacters(in: .whitespacesAndNewlines) != confirmedRouteSelection(for: field)?.title {
+                    searchCompleter(for: field).update(query: query)
+                }
             }
         }
-        .sheet(isPresented: $showRouteSearch) {
-            RouteSearchSheet(
-                initialStart: routeStartSelection,
-                initialEnd: routeEndSelection
-            ) { startSelection, endSelection in
-                routeStartSelection = startSelection
-                routeEndSelection = endSelection
-                refreshRoute()
-            }
+        .onChange(of: activeSearchCompleter?.completedQuery) { _, query in
+            guard let submission = pendingSearchSubmission, submission.field == focusedSearchField,
+                  submission.query == query else { return }
+            pendingSearchSubmission = nil
+            submitSearch(submission.field)
         }
         .fileImporter(
             isPresented: $showCoordinateImporter,
@@ -1100,28 +1246,37 @@ struct LocationSimulationView: View {
         .onAppear {
             loadBookmarks()
             if let routeCoordinates = simulationSession.routeCoordinates {
-                coordinate = nil
+                isRouteMode = true
+                travelMode = simulationSession.routeTravelMode
                 routePolyline = makeRoutePolyline(for: routeCoordinates)
-                routeStartSelection = routeCoordinates.first.map {
-                    RouteSearchSelection(title: "Route Start", coordinate: $0)
+                if routeStartSelection == nil, let first = routeCoordinates.first {
+                    routeStartSelection = .init(title: "Route Start", coordinate: first)
+                    startSearchText = routeStartSelection?.title ?? ""
                 }
-                routeEndSelection = routeCoordinates.last.map {
-                    RouteSearchSelection(title: "Route End", coordinate: $0)
+                if routeEndSelection == nil, let last = routeCoordinates.last {
+                    routeEndSelection = .init(title: "Route End", coordinate: last)
+                    destinationSearchText = routeEndSelection?.title ?? ""
                 }
                 if let routePolyline {
                     position = .rect(routePolyline.boundingMapRect)
                 }
-            } else if let activeCoordinate = simulationSession.coordinate {
-                coordinate = activeCoordinate
-                simulatedCoordinate = activeCoordinate
+            } else {
+                if let activeCoordinate = simulationSession.coordinate {
+                    simulatedCoordinate = activeCoordinate
+                    if !isRouteMode { selectPin(activeCoordinate) }
+                }
+                if isRouteMode, routePlaybackSamples.isEmpty, routeStartSelection != nil, routeEndSelection != nil {
+                    refreshRoute(savedDrivingRoute: savedDrivingRoute)
+                }
             }
         }
         .onDisappear {
             locationConnectionNotice = nil
-            routeLoadTask?.cancel()
-            routeLoadTask = nil
-            routeSpeedPrefetchTask?.cancel()
-            routeSpeedPrefetchTask = nil
+            searchRequests.removeAll()
+            dismissLocationSearch()
+            if isLoadingRoute || isPrefetchingRouteSpeeds {
+                resetRoutePlan()
+            }
             endBackgroundTask()
         }
     }
@@ -1141,16 +1296,97 @@ struct LocationSimulationView: View {
     }
 
     private func addBookmark() {
-        guard let coord = coordinate else { return }
         let name = newBookmarkName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bookmark = LocationBookmark(
-            name: name.isEmpty ? String(format: "%.4f, %.4f", coord.latitude, coord.longitude) : name,
-            latitude: coord.latitude,
-            longitude: coord.longitude
-        )
-        bookmarks.append(bookmark)
+        if isRouteMode, let start = routeStartSelection, let end = routeEndSelection {
+            let track = importedTrack ?? (routePlan == nil ? simulationSession.routeCoordinates : nil)
+            let drivingRoute: LocationBookmark.DrivingRoute?
+            if travelMode == .driving,
+               let path = routePlan?.displayCoordinates ?? simulationSession.routeCoordinates,
+               let speeds = routeSegmentSpeeds ?? simulationSession.routeSegmentSpeeds {
+                drivingRoute = .init(track: path.map(LocationBookmark.Point.init), segmentSpeeds: speeds)
+            } else {
+                drivingRoute = nil
+            }
+            bookmarks.append(LocationBookmark(
+                name: name.isEmpty ? "\(start.title) → \(end.title)" : name,
+                latitude: start.coordinate.latitude,
+                longitude: start.coordinate.longitude,
+                route: .init(startTitle: start.title, destinationTitle: end.title,
+                             destination: .init(end.coordinate), travelMode: travelMode,
+                             importedTrack: track?.map(LocationBookmark.Point.init), drivingRoute: drivingRoute)
+            ))
+        } else if !isRouteMode, let coordinate {
+            bookmarks.append(LocationBookmark(
+                name: name.isEmpty ? coordinateName(coordinate) : name,
+                latitude: coordinate.latitude,
+                longitude: coordinate.longitude
+            ))
+        }
         saveBookmarks()
         newBookmarkName = ""
+    }
+
+    private var bookmarkPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if bookmarks.isEmpty {
+                Text("No saved locations or routes")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(bookmarks) { bookmark in
+                            HStack {
+                                Button {
+                                    openBookmark(bookmark)
+                                } label: {
+                                    Label(bookmark.name, systemImage: bookmark.route == nil ? "mappin" : "point.topleft.down.curvedto.point.bottomright.up")
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy || isRouteRunning)
+
+                                Button(role: .destructive) {
+                                    bookmarks.removeAll { $0.id == bookmark.id }
+                                    saveBookmarks()
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .accessibilityLabel("Delete \(bookmark.name)")
+                            }
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(bookmarks.count, 4)) * 42)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func openBookmark(_ bookmark: LocationBookmark) {
+        guard !isRouteRunning else { return }
+        showBookmarks = false
+        searchRequests.removeAll()
+        dismissLocationSearch()
+        if let route = bookmark.route {
+            isRouteMode = true
+            travelMode = route.travelMode
+            routeStartSelection = .init(title: route.startTitle, coordinate: bookmark.coordinate)
+            routeEndSelection = .init(title: route.destinationTitle, coordinate: route.destination.coordinate)
+            startSearchText = route.startTitle
+            destinationSearchText = route.destinationTitle
+            importedTrack = route.importedTrack?.map(\.coordinate)
+            refreshRoute(savedDrivingRoute: route.drivingRoute)
+        } else {
+            isRouteMode = false
+            resetRouteSelection()
+            searchText = bookmark.name
+            selectPin(bookmark.coordinate)
+        }
     }
 
     private func setRoutePlan(_ plan: RouteSimulationPlan?) {
@@ -1168,25 +1404,153 @@ struct LocationSimulationView: View {
 
     // MARK: - Location
 
-    private func selectSearchResult(_ result: MKLocalSearchCompletion) {
-        searchText = ""
-        searchCompleter.results = []
+    private var activeSearchCompleter: LocationSearchCompleter? {
+        focusedSearchField.map { searchCompleter(for: $0) }
+    }
 
+    private func searchCompleter(for field: LocationSearchField) -> LocationSearchCompleter {
+        switch field {
+        case .pin: return pinSearchCompleter
+        case .start: return startSearchCompleter
+        case .end: return destinationSearchCompleter
+        }
+    }
+
+    private func searchQuery(for field: LocationSearchField) -> String {
+        switch field {
+        case .pin: return searchText
+        case .start: return startSearchText
+        case .end: return destinationSearchText
+        }
+    }
+
+    private func confirmedRouteSelection(for field: LocationSearchField) -> RouteSearchSelection? {
+        switch field {
+        case .pin: return nil
+        case .start: return routeStartSelection
+        case .end: return routeEndSelection
+        }
+    }
+
+    private func updateSearch(_ query: String, for field: LocationSearchField) {
+        if query.trimmingCharacters(in: .whitespacesAndNewlines) == confirmedRouteSelection(for: field)?.title {
+            return
+        }
+        pendingSearchSubmission = nil
+        searchRequests[field] = nil
+        switch field {
+        case .pin:
+            break
+        case .start:
+            if routeStartSelection != nil {
+                routeStartSelection = nil
+                importedTrack = nil
+                resetRoutePlan()
+            }
+        case .end:
+            if routeEndSelection != nil {
+                routeEndSelection = nil
+                importedTrack = nil
+                resetRoutePlan()
+            }
+        }
+        searchCompleter(for: field).update(query: query)
+    }
+
+    private func dismissLocationSearch() {
+        pendingSearchSubmission = nil
+        searchRequests[.pin] = nil
+        activeSearchCompleter?.update(query: "")
+        focusedSearchField = nil
+    }
+
+    private func selectSearchResult(_ result: MKLocalSearchCompletion, field: LocationSearchField) {
+        pendingSearchSubmission = nil
+        let requestID = UUID()
+        searchRequests[field] = requestID
         let request = MKLocalSearch.Request(completion: result)
-        MKLocalSearch(request: request).start { response, _ in
-            if let item = response?.mapItems.first {
-                applySelection(item.placemark.coordinate)
+        MKLocalSearch(request: request).start { response, error in
+            DispatchQueue.main.async {
+                guard searchRequests[field] == requestID else { return }
+                searchRequests[field] = nil
+                guard isRouteMode == (field != .pin), !isBusy, !isRouteRunning else { return }
+                guard let item = response?.mapItems.first else {
+                    alertTitle = "Location Search Failed"
+                    alertMessage = error?.localizedDescription ?? "Could not resolve that location."
+                    showAlert = true
+                    return
+                }
+
+                let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let title = name.isEmpty ? result.title : name
+                let advanceToDestination = field == .start && focusedSearchField == .start
+                searchCompleter(for: field).update(query: "")
+                applySearchSelection(.init(title: title, coordinate: item.placemark.coordinate), field: field)
+                if field == .pin {
+                    searchText = ""
+                } else if advanceToDestination {
+                    focusedSearchField = .end
+                }
             }
         }
     }
 
-    private func applyCoordinatesFromSearchText() {
-        let importedCoordinates = CoordinateImportParser.parseInline(searchText)
-        guard !importedCoordinates.isEmpty else { return }
+    private func submitSearch(_ field: LocationSearchField) {
+        let query = searchQuery(for: field).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        if query == confirmedRouteSelection(for: field)?.title {
+            dismissLocationSearch()
+            return
+        }
+        let parsedCoordinates = coordinates(in: query)
+        if field == .pin, !parsedCoordinates.isEmpty {
+            dismissLocationSearch()
+            applyImportedCoordinates(parsedCoordinates, sourceName: "Imported")
+        } else if let coordinate = parsedCoordinates.first, parsedCoordinates.count == 1 {
+            applySearchSelection(.init(title: coordinateName(coordinate), coordinate: coordinate), field: field)
+        } else {
+            let completer = searchCompleter(for: field)
+            completer.update(query: query)
+            if completer.isSearching {
+                pendingSearchSubmission = (field, query)
+            } else if let firstResult = completer.results.first {
+                selectSearchResult(firstResult, field: field)
+            } else {
+                alertTitle = "Location Search Failed"
+                alertMessage = "No matching location found."
+                showAlert = true
+            }
+        }
+    }
 
-        searchText = ""
-        searchCompleter.results = []
-        applyImportedCoordinates(importedCoordinates, sourceName: "Imported")
+    private func coordinates(in query: String) -> [CLLocationCoordinate2D] {
+        guard query.range(of: #"^[0-9\s.,;+\-]+$"#, options: .regularExpression) != nil else { return [] }
+        return CoordinateImportParser.parseInline(query)
+    }
+
+    private func applySearchSelection(_ selection: RouteSearchSelection, field: LocationSearchField) {
+        guard !isBusy, !isRouteRunning else { return }
+        searchRequests[field] = nil
+        if focusedSearchField == field { dismissLocationSearch() }
+        switch field {
+        case .pin:
+            searchText = selection.title
+            selectPin(selection.coordinate)
+        case .start:
+            routeStartSelection = selection
+            startSearchText = selection.title
+        case .end:
+            routeEndSelection = selection
+            destinationSearchText = selection.title
+        }
+        if field != .pin {
+            importedTrack = nil
+            refreshRoute()
+        }
+    }
+
+    private func coordinateName(_ coordinate: CLLocationCoordinate2D) -> String {
+        String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
     }
 
     private func importCoordinates(_ result: Result<[URL], Error>) {
@@ -1234,37 +1598,37 @@ struct LocationSimulationView: View {
         }
 
         if coordinates.count == 1 {
-            applySelection(firstCoordinate)
+            isRouteMode = false
+            resetRouteSelection()
+            searchText = coordinateName(firstCoordinate)
+            selectPin(firstCoordinate)
             return
         }
 
-        routeLoadTask?.cancel()
-        routeLoadTask = nil
-        routeSpeedPrefetchTask?.cancel()
-        routeSpeedPrefetchTask = nil
-        routeRequestID = UUID()
-        setRoutePlan(nil)
-        routePlaybackSamples = []
-        routePlaybackCoordinate = nil
-        isLoadingRoute = false
-        isPrefetchingRouteSpeeds = false
-        coordinate = nil
+        guard let lastCoordinate = coordinates.last else { return }
+        dismissLocationSearch()
+        isRouteMode = true
+        importedTrack = coordinates
+        routeStartSelection = .init(title: "\(sourceName) Start", coordinate: firstCoordinate)
+        routeEndSelection = .init(title: "\(sourceName) Destination", coordinate: lastCoordinate)
+        startSearchText = routeStartSelection?.title ?? ""
+        destinationSearchText = routeEndSelection?.title ?? ""
+        refreshRoute()
+    }
 
+    private func prepareImportedRoute(_ coordinates: [CLLocationCoordinate2D], requestID: UUID) {
         let displayCoordinates = sampledRouteCoordinates(
             from: coordinates,
             targetDistance: RouteSimulationDefaults.pathSamplingDistance
         )
+        prepareRoute(displayCoordinates, requestID: requestID)
+    }
 
-        guard displayCoordinates.count > 1,
-              let lastCoordinate = displayCoordinates.last else {
-            applySelection(firstCoordinate)
-            return
-        }
-
+    private func prepareRoute(_ displayCoordinates: [CLLocationCoordinate2D], requestID: UUID,
+                              savedSegmentSpeeds: [CLLocationSpeed]? = nil) {
+        guard displayCoordinates.count > 1 else { return }
         let distance = distanceAlong(displayCoordinates)
-        let fallbackSpeed = RouteSimulationDefaults.importedRouteFallbackSpeedMetersPerSecond
-        routeStartSelection = RouteSearchSelection(title: "\(sourceName) Start", coordinate: firstCoordinate)
-        routeEndSelection = RouteSearchSelection(title: "\(sourceName) End", coordinate: lastCoordinate)
+        let fallbackSpeed = travelMode.fixedSpeed ?? RouteSimulationDefaults.importedRouteFallbackSpeedMetersPerSecond
         setRoutePlan(RouteSimulationPlan(
             displayCoordinates: displayCoordinates,
             distance: distance,
@@ -1275,23 +1639,26 @@ struct LocationSimulationView: View {
             position = .rect(routePolyline.boundingMapRect)
         }
 
-        let requestID = UUID()
-        routeRequestID = requestID
-        prefetchRouteSpeeds(for: displayCoordinates, fallbackSpeed: fallbackSpeed, requestID: requestID)
+        prefetchRouteSpeeds(for: displayCoordinates, fallbackSpeed: fallbackSpeed, requestID: requestID,
+                           savedSegmentSpeeds: savedSegmentSpeeds)
     }
 
     private func prefetchRouteSpeeds(
         for displayCoordinates: [CLLocationCoordinate2D],
         fallbackSpeed: CLLocationSpeed,
-        requestID: UUID
+        requestID: UUID,
+        savedSegmentSpeeds: [CLLocationSpeed]? = nil
     ) {
         routeSpeedPrefetchTask?.cancel()
         routeSpeedPrefetchPercent = nil
         isPrefetchingRouteSpeeds = true
+        let fetchRoadSpeeds = travelMode == .driving && savedSegmentSpeeds == nil
         routeSpeedPrefetchTask = Task.detached(priority: .utility) {
-            let playbackSamples = await prefetchRoutePlaybackSamples(
+            let playback = await prefetchRoutePlaybackSamples(
                 displayCoordinates: displayCoordinates,
-                fallbackSpeedMetersPerSecond: fallbackSpeed
+                fallbackSpeedMetersPerSecond: fallbackSpeed,
+                fetchRoadSpeeds: fetchRoadSpeeds,
+                savedSegmentSpeeds: savedSegmentSpeeds
             ) { percent in
                 await MainActor.run {
                     guard !Task.isCancelled, routeRequestID == requestID else { return }
@@ -1300,7 +1667,12 @@ struct LocationSimulationView: View {
             }
             await MainActor.run {
                 guard !Task.isCancelled, routeRequestID == requestID else { return }
-                routePlaybackSamples = playbackSamples
+                routePlaybackSamples = playback.samples
+                routeSegmentSpeeds = playback.segmentSpeeds
+                if savedSegmentSpeeds != nil, let plan = routePlan {
+                    routePlan = .init(displayCoordinates: plan.displayCoordinates, distance: plan.distance,
+                                      expectedTravelTime: playback.samples.reduce(0) { $0 + $1.delayFromPrevious })
+                }
                 isPrefetchingRouteSpeeds = false
                 routeSpeedPrefetchTask = nil
             }
@@ -1337,7 +1709,7 @@ struct LocationSimulationView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.blue)
-                .disabled(isRouteRunning)
+                .accessibilityLabel("Save location bookmark")
             }
         } else {
             Text("Tap map to drop pin")
@@ -1364,7 +1736,9 @@ struct LocationSimulationView: View {
                     .foregroundStyle(.secondary)
             }
 
-            routeAttributionLink
+            if travelMode == .driving, routePlan != nil {
+                routeAttributionLink
+            }
 
             HStack(spacing: 12) {
                 Button("Stop", action: clear)
@@ -1377,15 +1751,28 @@ struct LocationSimulationView: View {
                     .disabled(
                         !pairingExists ||
                         isBusy ||
+                        isRouteRunning ||
                         isLoadingRoute ||
                         isPrefetchingRouteSpeeds ||
                         routePlan == nil ||
                         routePlaybackSamples.isEmpty
                     )
 
-                Button("Reset", action: resetRouteSelection)
-                    .buttonStyle(.bordered)
-                    .disabled(isBusy || isRouteRunning)
+                Button(action: resetRouteSelection) {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Reset route")
+                .disabled(isBusy || isRouteRunning)
+
+                Button {
+                    showSaveBookmark = true
+                } label: {
+                    Image(systemName: "bookmark")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Save route bookmark")
+                .disabled(routeStartSelection == nil || routeEndSelection == nil)
             }
         }
     }
@@ -1410,7 +1797,7 @@ struct LocationSimulationView: View {
         guard pairingExists,
               let routePlan,
               let firstCoordinate = routePlaybackSamples.first?.coordinate,
-              !isBusy else {
+              !isBusy, !isRouteRunning else {
             return
         }
         stopResendLoop()
@@ -1425,7 +1812,11 @@ struct LocationSimulationView: View {
             beginBackgroundTask()
             let routeID = LocationSimulationSession.shared.startRoute(
                 at: firstCoordinate,
-                coordinates: routePlan.displayCoordinates
+                coordinates: routePlan.displayCoordinates,
+                travelMode: travelMode,
+                segmentSpeeds: routeSegmentSpeeds,
+                distance: routePlaybackSamples.last?.distanceAlongRoute ?? routePlan.distance,
+                duration: routePlaybackSamples.reduce(0) { $0 + $1.delayFromPrevious }
             )
             simulatedCoordinate = nil
             routePlaybackCoordinate = firstCoordinate
@@ -1511,52 +1902,128 @@ struct LocationSimulationView: View {
         }
     }
 
-    private func applySelection(_ coordinate: CLLocationCoordinate2D) {
+    private func selectPin(_ coordinate: CLLocationCoordinate2D) {
         guard !isRouteRunning else { return }
-        if hasRouteContext {
-            resetRouteSelection()
-        }
         self.coordinate = coordinate
+        focusMap(on: coordinate)
+    }
+
+    private func focusMap(on coordinate: CLLocationCoordinate2D) {
+        position = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
+    }
+
+    private func selectMapPoint(_ coordinate: CLLocationCoordinate2D) {
+        guard !isBusy, !isRouteRunning else { return }
+        let field = isRouteMode
+            ? focusedSearchField ?? (routeStartSelection == nil ? .start : .end)
+            : .pin
+        applySearchSelection(.init(title: coordinateName(coordinate), coordinate: coordinate), field: field)
+    }
+
+    private func toggleRouteMode() {
+        searchRequests.removeAll()
+        dismissLocationSearch()
+        isRouteMode.toggle()
+        if isRouteMode {
+            if routeStartSelection == nil, let coordinate {
+                let title = searchText.isEmpty ? coordinateName(coordinate) : searchText
+                routeStartSelection = .init(title: title, coordinate: coordinate)
+                startSearchText = title
+            }
+            refreshRoute()
+        } else {
+            resetRoutePlan()
+            if coordinate == nil, let start = routeStartSelection {
+                searchText = start.title
+                selectPin(start.coordinate)
+            } else if let coordinate {
+                focusMap(on: coordinate)
+            }
+        }
+    }
+
+    private func swapRouteEndpoints() {
+        dismissLocationSearch()
+        searchRequests[.start] = nil
+        searchRequests[.end] = nil
+        let oldStart = routeStartSelection
+        let oldStartText = startSearchText
+        routeStartSelection = routeEndSelection
+        startSearchText = destinationSearchText
+        routeEndSelection = oldStart
+        destinationSearchText = oldStartText
+        importedTrack = importedTrack.map { Array($0.reversed()) }
+        refreshRoute()
     }
 
     private func resetRouteSelection() {
+        searchRequests.removeAll()
+        dismissLocationSearch()
+        resetRoutePlan()
+        routeStartSelection = nil
+        routeEndSelection = nil
+        startSearchText = ""
+        destinationSearchText = ""
+        importedTrack = nil
+        savedDrivingRoute = nil
+    }
+
+    private func resetRoutePlan() {
         routeLoadTask?.cancel()
         routeLoadTask = nil
         routeSpeedPrefetchTask?.cancel()
         routeSpeedPrefetchTask = nil
         routeRequestID = UUID()
         setRoutePlan(nil)
-        routeStartSelection = nil
-        routeEndSelection = nil
         routePlaybackSamples = []
+        routeSegmentSpeeds = nil
         routePlaybackCoordinate = nil
+        routeSpeedPrefetchPercent = nil
         isLoadingRoute = false
         isPrefetchingRouteSpeeds = false
     }
 
-    private func refreshRoute() {
-        routeLoadTask?.cancel()
-        routeSpeedPrefetchTask?.cancel()
-        setRoutePlan(nil)
-        routePlaybackSamples = []
+    private func refreshRoute(savedDrivingRoute: LocationBookmark.DrivingRoute? = nil) {
+        resetRoutePlan()
+        self.savedDrivingRoute = nil
 
         guard let routeStart = routeStartSelection?.coordinate,
               let routeEnd = routeEndSelection?.coordinate else {
-            isLoadingRoute = false
-            isPrefetchingRouteSpeeds = false
+            if let point = routeStartSelection?.coordinate ?? routeEndSelection?.coordinate {
+                focusMap(on: point)
+            }
             return
         }
 
-        let requestID = UUID()
-        routeRequestID = requestID
+        let requestID = routeRequestID
+        if travelMode == .driving, let savedDrivingRoute,
+           savedDrivingRoute.track.count > 1,
+           savedDrivingRoute.segmentSpeeds.count == savedDrivingRoute.track.count - 1,
+           savedDrivingRoute.segmentSpeeds.allSatisfy({ $0.isFinite && $0 > 0 }) {
+            self.savedDrivingRoute = savedDrivingRoute
+            prepareRoute(savedDrivingRoute.track.map(\.coordinate), requestID: requestID,
+                         savedSegmentSpeeds: savedDrivingRoute.segmentSpeeds)
+            return
+        }
+        if let importedTrack {
+            prepareImportedRoute(importedTrack, requestID: requestID)
+            return
+        }
+        let startPoint = MKMapPoint(routeStart)
+        let endPoint = MKMapPoint(routeEnd)
+        let bounds = MKMapRect(x: min(startPoint.x, endPoint.x), y: min(startPoint.y, endPoint.y),
+                               width: abs(startPoint.x - endPoint.x), height: abs(startPoint.y - endPoint.y))
+        let padding = 500 * MKMapPointsPerMeterAtLatitude(routeEnd.latitude)
+        position = .rect(bounds.insetBy(dx: -max(padding, bounds.width * 0.1),
+                                      dy: -max(padding, bounds.height * 0.1)))
         isLoadingRoute = true
-        isPrefetchingRouteSpeeds = false
+        let mode = travelMode
 
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: routeStart))
         request.destination = MKMapItem(placemark: MKPlacemark(coordinate: routeEnd))
         request.requestsAlternateRoutes = false
-        request.transportType = .automobile
+        request.transportType = mode.transportType
 
         routeLoadTask = Task {
             do {
@@ -1566,7 +2033,7 @@ struct LocationSimulationView: View {
                     throw NSError(
                         domain: "RouteSimulation",
                         code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "No drivable route was returned."]
+                        userInfo: [NSLocalizedDescriptionKey: "No route was returned for the selected travel mode."]
                     )
                 }
 
@@ -1574,15 +2041,14 @@ struct LocationSimulationView: View {
                     from: route.polyline.coordinateArray,
                     targetDistance: RouteSimulationDefaults.pathSamplingDistance
                 )
+                let estimatedSpeed = route.expectedTravelTime > 0 ? route.distance / route.expectedTravelTime
+                    : RouteSimulationDefaults.importedRouteFallbackSpeedMetersPerSecond
+                let fallbackSpeed = mode.fixedSpeed ?? estimatedSpeed
                 let routePlan = RouteSimulationPlan(
                     displayCoordinates: displayCoordinates,
                     distance: route.distance,
-                    expectedTravelTime: route.expectedTravelTime
+                    expectedTravelTime: mode.fixedSpeed == nil ? route.expectedTravelTime : route.distance / fallbackSpeed
                 )
-
-                let fallbackSpeed = route.expectedTravelTime > 0
-                    ? route.distance / route.expectedTravelTime
-                    : 13.4
 
                 await MainActor.run {
                     guard !Task.isCancelled, routeRequestID == requestID else { return }
@@ -1616,6 +2082,7 @@ struct LocationSimulationView: View {
         routePlaybackTask = Task {
             var lastSuccessfulCoordinate = routePlaybackSamples.first?.coordinate
 
+            let totalDistance = routePlaybackSamples.last?.distanceAlongRoute ?? 0
             for sample in routePlaybackSamples.dropFirst() {
                 try? await Task.sleep(for: .seconds(sample.delayFromPrevious))
                 guard !Task.isCancelled,
@@ -1647,20 +2114,24 @@ struct LocationSimulationView: View {
                 lastSuccessfulCoordinate = sample.coordinate
                 await MainActor.run {
                     routePlaybackCoordinate = sample.coordinate
-                    LocationSimulationSession.shared.updateCoordinate(sample.coordinate)
+                    if sample.distanceAlongRoute < totalDistance {
+                        let progress = sample.distanceAlongRoute / totalDistance
+                        LocationSimulationSession.shared.updateCoordinate(sample.coordinate, progress: progress)
+                    }
                 }
             }
 
-            guard await LocationSimulationSession.shared.waitUntilPlaying(routeID), !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
                 routePlaybackTask = nil
-                // The route has ended; while it stays set, isRouteRunning keeps
-                // map taps, search, bookmarks and Reset disabled.
-                LocationSimulationSession.shared.clearRoute()
                 if let lastSuccessfulCoordinate {
                     routePlaybackCoordinate = lastSuccessfulCoordinate
-                    startResendLoop(with: lastSuccessfulCoordinate)
+                    LocationSimulationSession.shared.holdRouteDestination(at: lastSuccessfulCoordinate) {
+                        LocationSimulationCommandQueue.shared.async {
+                            _ = locationUpdateCode(for: lastSuccessfulCoordinate)
+                        }
+                    }
                 }
             }
         }
@@ -1676,292 +2147,5 @@ struct LocationSimulationView: View {
 
     private func locationUpdateCode(for coordinate: CLLocationCoordinate2D) -> Int32 {
         simulate_location(deviceIP, coordinate.latitude, coordinate.longitude, pairingFilePath)
-    }
-}
-
-private struct RouteSearchSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    let initialStart: RouteSearchSelection?
-    let initialEnd: RouteSearchSelection?
-    let onApply: (RouteSearchSelection, RouteSearchSelection) -> Void
-
-    @StateObject private var startCompleter = LocationSearchCompleter()
-    @StateObject private var endCompleter = LocationSearchCompleter()
-    @State private var startQuery: String
-    @State private var endQuery: String
-    @State private var startSelection: RouteSearchSelection?
-    @State private var endSelection: RouteSearchSelection?
-    @State private var isResolvingSelection = false
-    @State private var errorMessage: String?
-    @FocusState private var focusedField: RouteSearchField?
-
-    init(
-        initialStart: RouteSearchSelection?,
-        initialEnd: RouteSearchSelection?,
-        onApply: @escaping (RouteSearchSelection, RouteSearchSelection) -> Void
-    ) {
-        self.initialStart = initialStart
-        self.initialEnd = initialEnd
-        self.onApply = onApply
-        _startQuery = State(initialValue: initialStart?.title ?? "")
-        _endQuery = State(initialValue: initialEnd?.title ?? "")
-        _startSelection = State(initialValue: initialStart)
-        _endSelection = State(initialValue: initialEnd)
-    }
-
-    private var activeResults: [MKLocalSearchCompletion] {
-        switch focusedField {
-        case .start:
-            return startCompleter.results
-        case .end:
-            return endCompleter.results
-        case .none:
-            return []
-        }
-    }
-
-    private var canApply: Bool {
-        startSelection != nil && endSelection != nil && !isResolvingSelection
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                routeField(
-                    title: "Start".localized,
-                    icon: "circle.fill",
-                    tint: .green,
-                    text: $startQuery,
-                    selection: startSelection,
-                    field: .start
-                )
-
-                routeField(
-                    title: "End".localized,
-                    icon: "flag.checkered.circle.fill",
-                    tint: .red,
-                    text: $endQuery,
-                    selection: endSelection,
-                    field: .end
-                )
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-
-                if isResolvingSelection {
-                    ProgressView("Resolving location…")
-                        .font(.footnote)
-                } else if !activeResults.isEmpty {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(activeResults.enumerated()), id: \.element) { index, result in
-                                Button {
-                                    resolve(result)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(result.title)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.primary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        if !result.subtitle.isEmpty {
-                                            Text(result.subtitle)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                    }
-                                    .padding(.vertical, 10)
-                                    .padding(.horizontal, 12)
-                                }
-                                .buttonStyle(.plain)
-
-                                if index < activeResults.count - 1 {
-                                    Divider()
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 260)
-                } else {
-                    Text("Search for a start and destination to build the route.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .padding(16)
-            .navigationTitle("Simulate Route")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                }
-
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Use Route") {
-                        guard let startSelection, let endSelection else { return }
-                        onApply(startSelection, endSelection)
-                        dismiss()
-                    }
-                    .disabled(!canApply)
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .onAppear {
-            if startSelection == nil {
-                focusedField = .start
-            } else if endSelection == nil {
-                focusedField = .end
-            }
-        }
-    }
-
-    private func routeField(
-        title: String,
-        icon: String,
-        tint: Color,
-        text: Binding<String>,
-        selection: RouteSearchSelection?,
-        field: RouteSearchField
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .foregroundStyle(tint)
-
-                TextField(title, text: text)
-                    .textInputAutocapitalization(.words)
-                    .autocorrectionDisabled()
-                    .focused($focusedField, equals: field)
-                    .submitLabel(field == .start ? .next : .done)
-                    .onChange(of: text.wrappedValue) { _, newValue in
-                        errorMessage = nil
-                        update(query: newValue, for: field)
-                    }
-                    .onSubmit {
-                        if field == .start {
-                            focusedField = .end
-                        } else {
-                            focusedField = nil
-                        }
-                    }
-            }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 4)
-
-            if let selection {
-                Text(String(format: "%.5f, %.5f", selection.coordinate.latitude, selection.coordinate.longitude))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func update(query: String, for field: RouteSearchField) {
-        switch field {
-        case .start:
-            if query != startSelection?.title {
-                startSelection = nil
-            }
-            startCompleter.update(query: query)
-        case .end:
-            if query != endSelection?.title {
-                endSelection = nil
-            }
-            endCompleter.update(query: query)
-        }
-    }
-
-    private func resolve(_ completion: MKLocalSearchCompletion) {
-        let field = focusedField ?? .start
-        let request = MKLocalSearch.Request(completion: completion)
-        isResolvingSelection = true
-        errorMessage = nil
-
-        MKLocalSearch(request: request).start { response, error in
-            DispatchQueue.main.async {
-                isResolvingSelection = false
-
-                guard let item = response?.mapItems.first else {
-                    errorMessage = error?.localizedDescription ?? "Could not resolve that location."
-                    return
-                }
-
-                let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let title = name.isEmpty ? completion.title : name
-                let selection = RouteSearchSelection(title: title, coordinate: item.placemark.coordinate)
-
-                switch field {
-                case .start:
-                    startSelection = selection
-                    startQuery = title
-                    startCompleter.results = []
-                    focusedField = .end
-                case .end:
-                    endSelection = selection
-                    endQuery = title
-                    endCompleter.results = []
-                    focusedField = nil
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Bookmarks Sheet
-
-struct BookmarksView: View {
-    @Binding var bookmarks: [LocationBookmark]
-    let onSelect: (LocationBookmark) -> Void
-    let onDelete: (IndexSet) -> Void
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if bookmarks.isEmpty {
-                    ContentUnavailableView(
-                        "No Bookmarks",
-                        systemImage: "bookmark.slash",
-                        description: Text("Drop a pin on the map and tap the bookmark icon to save a location.")
-                    )
-                } else {
-                    List {
-                        ForEach(bookmarks) { bookmark in
-                            Button {
-                                onSelect(bookmark)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bookmark.name)
-                                        .foregroundStyle(.primary)
-                                    Text(String(format: "%.6f, %.6f", bookmark.latitude, bookmark.longitude))
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .onDelete(perform: onDelete)
-                    }
-                }
-            }
-            .navigationTitle("Bookmarks")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if !bookmarks.isEmpty {
-                    EditButton()
-                }
-            }
-        }
     }
 }
