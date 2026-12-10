@@ -97,7 +97,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
           files: StikDebug-${{ steps.version.outputs.version }}.ipa
-          generate_release_notes: true
+          generate_release_notes: false
           fail_on_unmatched_files: true
 
   update-source:
