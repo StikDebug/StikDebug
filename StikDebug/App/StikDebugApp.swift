@@ -39,9 +39,10 @@ struct StikDebugApp: App {
             }
             let pairingFileRemoved = TunnelManager.shared.isConnected &&
                 !FileManager.default.fileExists(atPath: PairingFileStore.url.path)
-            if shouldAttemptTunnelReconnect || pairingFileRemoved {
+            let shouldRefreshConnection = shouldAttemptTunnelReconnect
+            if shouldRefreshConnection || pairingFileRemoved {
                 shouldAttemptTunnelReconnect = false
-                startTunnelInBackground(showErrorUI: false)
+                startTunnelInBackground(showErrorUI: false, reconnect: shouldRefreshConnection)
             }
         default:
             break

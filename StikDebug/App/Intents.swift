@@ -311,9 +311,11 @@ struct StikDebugShortcuts: AppShortcutsProvider {
 // MARK: - Shared Tunnel Helper
 
 func ensureTunnel() async {
-    await MainActor.run {
-        markTunnelDisconnected()
+    let isConnecting = await MainActor.run {
         startTunnelInBackground(showErrorUI: false)
+        return TunnelManager.shared.isStarting
     }
-    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    if isConnecting {
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+    }
 }

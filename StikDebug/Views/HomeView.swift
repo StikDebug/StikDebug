@@ -397,7 +397,6 @@ struct HomeView: View {
         AccessibilityAnnouncer.announce(startingMessage)
 
         if triggeredByURLScheme {
-            markTunnelDisconnected()
             startTunnelInBackground(showErrorUI: false)
         }
 

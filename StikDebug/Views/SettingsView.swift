@@ -264,7 +264,7 @@ struct SettingsView: View {
                     try PairingFileStore.importFromPicker(url, fileManager: fileManager)
                     isImportingFile = false
                     pairingImportMessage = (String(localized: "Imported successfully"), false)
-                    startTunnelInBackground()
+                    TunnelManager.shared.restart()
                     schedulePairingStatusDismiss()
                 } catch {
                     isImportingFile = false

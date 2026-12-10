@@ -10,6 +10,7 @@ final class TunnelManager: ObservableObject {
     static let shared = TunnelManager()
 
     @Published private(set) var isConnected = false
+    @Published private(set) var hasConnectedThisSession = false
 
     @Published private(set) var isStarting = false
     @Published private(set) var lastError: NSError?
@@ -40,10 +41,10 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    func start(showErrorUI: Bool = true) {
+    func start(showErrorUI: Bool = true, reconnect: Bool = false) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                self.start(showErrorUI: showErrorUI)
+                self.start(showErrorUI: showErrorUI, reconnect: reconnect)
             }
             return
         }
@@ -55,6 +56,7 @@ final class TunnelManager: ObservableObject {
             finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
             return
         }
+        guard reconnect || !isConnected else { return }
 
         lastError = nil
         lastDiagnosis = nil
@@ -117,12 +119,14 @@ final class TunnelManager: ObservableObject {
         case .success:
             lastError = nil
             lastDiagnosis = nil
+            hasConnectedThisSession = true
             isConnected = true
             setConnectionNotice(notice)
             LogManager.shared.addInfoLog("Tunnel connected successfully")
             mountDeveloperDiskImageIfNeeded()
         case .failure(let error):
             setConnectionNotice(nil)
+            hasConnectedThisSession = false
             lastDiagnosis = diagnosis
             lastError = error
             isConnected = false
@@ -205,8 +209,8 @@ final class TunnelManager: ObservableObject {
     }
 }
 
-func startTunnelInBackground(showErrorUI: Bool = true) {
-    TunnelManager.shared.start(showErrorUI: showErrorUI)
+func startTunnelInBackground(showErrorUI: Bool = true, reconnect: Bool = false) {
+    TunnelManager.shared.start(showErrorUI: showErrorUI, reconnect: reconnect)
 }
 
 func markTunnelDisconnected() {

@@ -838,11 +838,17 @@ final class LocationSearchCompleter: NSObject, ObservableObject, MKLocalSearchCo
 
 struct LocationSimulationView: View {
     @ObservedObject private var tunnel = TunnelManager.shared
-    @State private var showConnectedStatus = true
+    @State private var showConnectedStatus = false
     @State private var locationConnectionNotice: String?
     @State private var connectionErrorMessage: String?
     private var isDeviceConnected: Bool {
         tunnel.isConnected && !tunnel.isStarting && tunnel.lastError == nil && connectionErrorMessage == nil
+    }
+    private var needsConnectionStatus: Bool {
+        if tunnel.isStarting {
+            return !tunnel.hasConnectedThisSession || connectionErrorMessage != nil
+        }
+        return !isDeviceConnected
     }
     @ObservedObject private var simulationSession = LocationSimulationSession.shared
     @State private var coordinate: CLLocationCoordinate2D?
@@ -968,7 +974,10 @@ struct LocationSimulationView: View {
         if searchRequests[.start] != nil || searchRequests[.end] != nil {
             return "Finding locations…"
         }
-        return "Choose a start and destination."
+        if routeStartSelection == nil {
+            return String(localized: "Tap the map or search for a start.")
+        }
+        return String(localized: "Tap the map or search for a destination.")
     }
 
     private var routeAttributionLink: some View {
@@ -1134,7 +1143,8 @@ struct LocationSimulationView: View {
         }
         .safeAreaInset(edge: .top) {
             VStack(spacing: 8) {
-                if locationConnectionNotice != nil || !isDeviceConnected || showConnectedStatus || tunnel.connectionNotice != nil {
+                if locationConnectionNotice != nil || needsConnectionStatus ||
+                    (showConnectedStatus && isDeviceConnected) || tunnel.connectionNotice != nil {
                     Group {
                         if let notice = locationConnectionNotice {
                             Label(notice, systemImage: "airplane")
@@ -1156,13 +1166,14 @@ struct LocationSimulationView: View {
             .padding(.horizontal)
             .padding(.top, 4)
         }
-        .task(id: isDeviceConnected) {
-            showConnectedStatus = true
-            guard isDeviceConnected else { return }
-            do {
-                try await Task.sleep(for: .seconds(3))
-                showConnectedStatus = false
-            } catch {}
+        .onChange(of: needsConnectionStatus) { wasVisible, isVisible in
+            showConnectedStatus = wasVisible && !isVisible && isDeviceConnected
+        }
+        .task(id: showConnectedStatus) {
+            guard showConnectedStatus else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            showConnectedStatus = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .locationTunnelConnected).receive(on: DispatchQueue.main)) { notification in
             locationConnectionNotice = notification.object as? String
@@ -1271,6 +1282,7 @@ struct LocationSimulationView: View {
             }
         }
         .onDisappear {
+            showConnectedStatus = false
             locationConnectionNotice = nil
             searchRequests.removeAll()
             dismissLocationSearch()
@@ -1691,30 +1703,33 @@ struct LocationSimulationView: View {
             Text(String(format: "%.6f, %.6f", coord.latitude, coord.longitude))
                 .font(.footnote.monospaced())
                 .foregroundStyle(.secondary)
-
-            HStack(spacing: 12) {
-                Button("Stop", action: clear)
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(!pairingExists || isBusy || !hasActiveSimulation)
-
-                Button("Simulate Location", action: simulate)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!pairingExists || isBusy || isLoadingRoute)
-
-                Button {
-                    showSaveBookmark = true
-                } label: {
-                    Image(systemName: "bookmark")
-                }
-                .buttonStyle(.bordered)
-                .tint(.blue)
-                .accessibilityLabel("Save location bookmark")
-            }
         } else {
-            Text("Tap map to drop pin")
-                .font(.subheadline)
+            Text("Tap the map or search for a location.")
+                .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
+
+        HStack(spacing: 12) {
+            Button("Stop", action: clear)
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .disabled(!pairingExists || isBusy || !hasActiveSimulation)
+
+            Button("Simulate Location", action: simulate)
+                .buttonStyle(.borderedProminent)
+                .disabled(coordinate == nil || !pairingExists || isBusy || isLoadingRoute)
+
+            resetSelectionButton
+
+            Button {
+                showSaveBookmark = true
+            } label: {
+                Image(systemName: "bookmark")
+            }
+            .buttonStyle(.bordered)
+            .tint(.blue)
+            .accessibilityLabel("Save location bookmark")
+            .disabled(coordinate == nil)
         }
     }
 
@@ -1758,12 +1773,7 @@ struct LocationSimulationView: View {
                         routePlaybackSamples.isEmpty
                     )
 
-                Button(action: resetRouteSelection) {
-                    Image(systemName: "arrow.counterclockwise")
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("Reset route")
-                .disabled(isBusy || isRouteRunning)
+                resetSelectionButton
 
                 Button {
                     showSaveBookmark = true
@@ -1775,6 +1785,24 @@ struct LocationSimulationView: View {
                 .disabled(routeStartSelection == nil || routeEndSelection == nil)
             }
         }
+    }
+
+    private var resetSelectionButton: some View {
+        let hasSelection = isRouteMode ? routeStartSelection != nil || routeEndSelection != nil : coordinate != nil
+        return Button {
+            if isRouteMode {
+                resetRouteSelection()
+            } else {
+                dismissLocationSearch()
+                coordinate = nil
+                searchText = ""
+            }
+        } label: {
+            Image(systemName: "arrow.counterclockwise")
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(isRouteMode ? "Reset route" : "Reset location")
+        .disabled(!hasSelection || isBusy || isRouteRunning)
     }
 
     private func simulate() {
