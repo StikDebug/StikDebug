@@ -4,6 +4,7 @@
 //
 
 import AVFoundation
+import UIKit
 
 final class BackgroundAudioManager {
     static let shared = BackgroundAudioManager()
@@ -12,9 +13,15 @@ final class BackgroundAudioManager {
     private var player = AVAudioPlayerNode()
     private var isRunning = false
     private var activityCount = 0
+    private var liveActivityDebugCount = 0
     private var healthCheckTimer: Timer?
+    private var isInBackground = UIApplication.shared.applicationState == .background
 
     private init() {
+        NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackground(_:)),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(willEnterForeground(_:)),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleInterruption),
@@ -43,8 +50,22 @@ final class BackgroundAudioManager {
         refreshRunningState()
     }
 
+    func requestLiveActivityDebugAudio() {
+        liveActivityDebugCount += 1
+        refreshRunningState()
+    }
+
+    func releaseLiveActivityDebugAudio() {
+        liveActivityDebugCount = max(liveActivityDebugCount - 1, 0)
+        refreshRunningState()
+    }
+
     private func refreshRunningState() {
-        let shouldRun = activityCount > 0 && UserDefaults.standard.bool(forKey: "keepAliveAudio")
+        let method = KeepAliveMethod.current
+        let shouldRun = isInBackground && (
+            (activityCount > 0 && (method == .silentAudio || method == .liveActivities)) ||
+            (liveActivityDebugCount > 0 && method == .liveActivities)
+        )
         guard shouldRun != isRunning else {
             if shouldRun {
                 recoverIfNeeded()
@@ -63,6 +84,16 @@ final class BackgroundAudioManager {
             engine.stop()
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    @objc private func didEnterBackground(_ notification: Notification) {
+        isInBackground = true
+        refreshRunningState()
+    }
+
+    @objc private func willEnterForeground(_ notification: Notification) {
+        isInBackground = false
+        refreshRunningState()
     }
 
     private func startEngine() {

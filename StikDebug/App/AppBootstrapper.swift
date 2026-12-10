@@ -11,7 +11,7 @@ enum AppBootstrapper {
     static func configure() {
         IdeviceLogFileManager.shared.prepareForLogging()
         registerDefaultSettings()
-        ensureKeepAliveSelection()
+        KeepAliveMethod.migrateSelection()
         applyDocumentPickerCopyWorkaround()
     }
 
@@ -22,17 +22,8 @@ enum AppBootstrapper {
         UserDefaults.standard.register(defaults: [
             "enableAdvancedOptions": enableAdvancedOptions,
             UserDefaults.Keys.txmOverride: false,
-            UserDefaults.Keys.confirmExternalJITRequests: true,
-            "keepAliveAudio": true,
-            "keepAliveLocation": true
+            UserDefaults.Keys.confirmExternalJITRequests: true
         ])
-    }
-
-    private static func ensureKeepAliveSelection() {
-        let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: "keepAliveAudio"), !defaults.bool(forKey: "keepAliveLocation") {
-            defaults.set(true, forKey: "keepAliveAudio")
-        }
     }
 
     private static func applyDocumentPickerCopyWorkaround() {

@@ -2,21 +2,20 @@ import Combine
 import Darwin
 import Foundation
 import Network
-import UserNotifications
+import UIKit
 import idevice
 
 enum OnDevicePairingPhase: Equatable {
     case idle
     case discovering
     case waiting
-    case pin(String)
     case appleTVPIN
     case success(name: String, model: String, isLocal: Bool)
     case failed(String)
 
     var isRunning: Bool {
         switch self {
-        case .discovering, .waiting, .pin, .appleTVPIN:
+        case .discovering, .waiting, .appleTVPIN:
             return true
         default:
             return false
@@ -50,7 +49,9 @@ final class OnDevicePairingService: ObservableObject {
     private var appleTVPINSession: AppleTVPINSession?
     private var exportDirectory: URL?
     private var keepAliveRunning = false
-    private(set) var hostname = "StikDebug"
+    private var pairingActivity: KeepAliveLiveActivity.Session?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    let hostname = "StikDebug"
 
     private init() {
         appleTVDiscovery.onUpdate = { [weak self] devices in
@@ -63,15 +64,13 @@ final class OnDevicePairingService: ObservableObject {
 
         clearExport()
         mode = nil
-        hostname = Self.makeHostname()
         let operationID = UUID()
         self.operationID = operationID
         phoneOperationID = advertisePhone ? operationID : nil
         phase = .discovering
-        if advertisePhone {
-            if #available(iOS 27.0, *) {
-                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-            }
+        if advertisePhone, #available(iOS 27.0, *) {
+            startPairingActivity()
+            startKeepAlive()
         }
 
         Task {
@@ -79,6 +78,8 @@ final class OnDevicePairingService: ObservableObject {
                 guard self.operationID == operationID else { return }
                 self.operationID = nil
                 self.phoneOperationID = nil
+                self.endPairingActivity()
+                self.stopKeepAlive()
                 self.phase = .failed("Local Network permission is required. Enable it in Settings, then try again.")
                 return
             }
@@ -89,11 +90,6 @@ final class OnDevicePairingService: ObservableObject {
                 self.appleTVDiscovery.start()
             }
             if advertisePhone {
-                if #available(iOS 27.0, *) {
-                    BackgroundAudioManager.shared.requestStart()
-                    BackgroundLocationManager.shared.requestStart()
-                    self.keepAliveRunning = true
-                }
                 self.runPairing(operationID: operationID)
             }
         }
@@ -109,6 +105,7 @@ final class OnDevicePairingService: ObservableObject {
         phoneOperationID = nil
         stopAdvertising()
         closeListener()
+        endPairingActivity()
         stopKeepAlive()
 
         let session = AppleTVPINSession { [weak self] in
@@ -147,6 +144,7 @@ final class OnDevicePairingService: ObservableObject {
         selectedAppleTVName = nil
         stopAdvertising()
         closeListener()
+        endPairingActivity()
         stopKeepAlive()
         clearExport()
         mode = nil
@@ -163,11 +161,10 @@ final class OnDevicePairingService: ObservableObject {
     }
 
     private func runPairing(operationID: UUID) {
-        let context = UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())
         let hostname = self.hostname
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Self.performPairing(context: context, hostname: hostname, listenerReady: { fd, serviceID, txt in
+            let result = Self.performPairing(hostname: hostname, listenerReady: { fd, serviceID, txt in
                 DispatchQueue.main.sync {
                     guard self.phoneOperationID == operationID else {
                         return false
@@ -181,9 +178,13 @@ final class OnDevicePairingService: ObservableObject {
                     guard self.phoneOperationID == operationID else { return false }
                     self.mode = isLocal ? .localDevice : .otherDevice
                     self.phase = .waiting
+                    KeepAliveLiveActivity.update(self.pairingActivity, work: .pairingConfirmation)
                     self.appleTVDiscovery.stop()
                     if !isLocal {
-                        self.stopKeepAlive()
+                        self.endBackgroundTask()
+                        if KeepAliveMethod.current != .liveActivities {
+                            self.stopKeepAlive()
+                        }
                     }
                     return true
                 }
@@ -197,7 +198,6 @@ final class OnDevicePairingService: ObservableObject {
                 self.phoneOperationID = nil
                 self.closeListener()
                 self.stopAdvertising()
-                self.stopKeepAlive()
 
                 self.finish(result)
             }
@@ -205,8 +205,10 @@ final class OnDevicePairingService: ObservableObject {
     }
 
     private func finish(_ result: OnDevicePairingResult) {
+        stopKeepAlive()
         switch result {
         case .success(let device):
+            endPairingActivity(completion: .paired)
             exportURL = device.exportURL
             exportDirectory = device.exportDirectory
             placementTarget = device.address.map {
@@ -217,6 +219,7 @@ final class OnDevicePairingService: ObservableObject {
                 NotificationCenter.default.post(name: .pairingFileImported, object: nil)
             }
         case .failure(let message):
+            endPairingActivity()
             phase = .failed(message)
         }
     }
@@ -230,16 +233,7 @@ final class OnDevicePairingService: ObservableObject {
         placementTarget = nil
     }
 
-    private static func makeHostname() -> String {
-        let characters = Array("abcdefghijklmnopqrstuvwxyz0123456789")
-        var suffix = [characters[Int.random(in: 0..<26)], characters[Int.random(in: 26..<characters.count)]]
-        suffix += (0..<4).map { _ in characters[Int.random(in: 0..<characters.count)] }
-        suffix.shuffle()
-        return "StikDebug-\(String(suffix))"
-    }
-
     nonisolated private static func performPairing(
-        context: UInt,
         hostname: String,
         listenerReady: (Int32, String, [String: Data]) -> Bool,
         peerConnected: (Bool) -> Bool,
@@ -257,7 +251,7 @@ final class OnDevicePairingService: ObservableObject {
                     pairable_host_prepare(
                         name,
                         model,
-                        false,
+                        true,
                         &host,
                         &serviceIDPointer,
                         &txtPointer,
@@ -316,15 +310,15 @@ final class OnDevicePairingService: ObservableObject {
 
         var peer: UnsafeMutablePointer<RpPairingPeerDeviceC>?
         var pairingFile: OpaquePointer?
-        let callbackContext = UnsafeMutableRawPointer(bitPattern: context)
-        if let ffiError = pairable_host_accept_fd(
+        let ffiError = pairable_host_accept_fd(
             host,
             connection,
-            onDevicePairingPINCallback,
-            callbackContext,
+            { _, _ in },
+            nil,
             &peer,
             &pairingFile
-        ) {
+        )
+        if let ffiError {
             return .failure(consumePairingError(ffiError, fallback: "Pairing failed"))
         }
 
@@ -524,8 +518,8 @@ final class OnDevicePairingService: ObservableObject {
             port: Int32(port)
         )
         service.setTXTRecord(NetService.data(fromTXTRecord: txt))
-        service.publish()
         netService = service
+        service.publish()
     }
 
     private func stopAdvertising() {
@@ -540,6 +534,13 @@ final class OnDevicePairingService: ObservableObject {
         listenerFD = -1
     }
 
+    private func startKeepAlive() {
+        guard !keepAliveRunning else { return }
+        keepAliveRunning = true
+        BackgroundAudioManager.shared.requestStart()
+        BackgroundLocationManager.shared.requestStart()
+    }
+
     private func stopKeepAlive() {
         guard keepAliveRunning else { return }
         keepAliveRunning = false
@@ -547,20 +548,35 @@ final class OnDevicePairingService: ObservableObject {
         BackgroundLocationManager.shared.requestStop()
     }
 
-    fileprivate func presentPIN(_ pin: String) {
-        guard mode == .localDevice || mode == .otherDevice else { return }
-        guard phase.isRunning else { return }
-        phase = .pin(pin)
-
-        if mode == .localDevice {
-            let content = UNMutableNotificationContent()
-            content.title = "StikDebug pairing code"
-            content.body = "Enter \(pin) to finish pairing."
-            content.sound = .default
-            UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: "stikdebug.pairing.pin", content: content, trigger: nil)
-            )
+    private func startPairingActivity() {
+        endBackgroundTask()
+        pairingActivity = KeepAliveLiveActivity.start(.pairingSetup)
+        if KeepAliveLiveActivity.isEnabled {
+            backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "StikDebugPairing") { [weak self] in
+                self?.endBackgroundTask()
+            }
         }
+    }
+
+    private func endPairingActivity(completion: KeepAliveLiveActivity.Work? = nil) {
+        let activityEnd = KeepAliveLiveActivity.end(pairingActivity, completion: completion)
+        pairingActivity = nil
+        if let activityEnd, completion != nil, backgroundTaskID != .invalid {
+            let taskID = backgroundTaskID
+            Task { [weak self] in
+                await activityEnd.value
+                guard let self, self.backgroundTaskID == taskID else { return }
+                self.endBackgroundTask()
+            }
+        } else {
+            endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
     }
 
     nonisolated private static func makeListener() throws -> Int32 {
@@ -824,15 +840,6 @@ private final class PairingLocalNetworkAuthorization {
         listener?.cancel()
         listener = nil
         continuation.resume(returning: authorized)
-    }
-}
-
-private let onDevicePairingPINCallback: PairableHostPinCb = { pin, context in
-    guard let pin, let context else { return }
-    let service = Unmanaged<OnDevicePairingService>.fromOpaque(context).takeUnretainedValue()
-    let value = String(cString: pin)
-    DispatchQueue.main.async {
-        service.presentPIN(value)
     }
 }
 

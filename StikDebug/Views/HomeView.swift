@@ -355,20 +355,27 @@ struct HomeView: View {
         .accessibilityLabel(feedback.message)
     }
 
-    private func getJsCallback(_ script: Data, name: String? = nil, resumeBundleID: String? = nil) -> DebugAppCallback {
+    private func getJsCallback(_ script: Data, name: String? = nil, resumeBundleID: String? = nil, keepAliveLease: DebugKeepAliveLease) -> DebugAppCallback {
         return { pid, debugProxyHandle, remoteServerHandle, semaphore in
+            var scriptSucceeded = false
             let model = RunJSViewModel(pid: Int(pid),
                                        debugProxy: debugProxyHandle,
                                        remoteServer: remoteServerHandle,
                                        semaphore: semaphore,
                                        resumeBundleID: resumeBundleID)
+            keepAliveLease.scriptDidStart(model)
+            defer { keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput) }
 
             DispatchQueue.main.async {
                 scriptRunModel = model
             }
 
             do {
-                try model.runScript(data: script, name: name)
+                scriptSucceeded = try model.runScript(
+                    data: script,
+                    name: name,
+                    onOutput: KeepAliveLiveActivity.isEnabled ? keepAliveLease.scriptDidLog : nil
+                )
             } catch {
                 semaphore.signal()
                 DispatchQueue.main.async {
@@ -392,8 +399,8 @@ struct HomeView: View {
             startTunnelInBackground(showErrorUI: false)
         }
 
+        let keepAliveLease = DebugKeepAliveLease()
         DispatchQueue.global(qos: .background).async {
-            let keepAliveLease = DebugKeepAliveLease()
             defer { keepAliveLease.invalidate() }
 
             if triggeredByURLScheme, !waitForJITPrerequisites() {
@@ -449,7 +456,12 @@ struct HomeView: View {
 
             var callback: DebugAppCallback? = nil
             if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
-                callback = getJsCallback(sd, name: scriptName ?? bundleID ?? "Script", resumeBundleID: resumeBundleID)
+                callback = getJsCallback(
+                    sd,
+                    name: scriptName ?? bundleID ?? "Script",
+                    resumeBundleID: resumeBundleID,
+                    keepAliveLease: keepAliveLease
+                )
             }
 
             var lastDebugMessage: String?
@@ -470,10 +482,12 @@ struct HomeView: View {
             }
 
             if success {
-                DispatchQueue.main.async {
+                let activityEnd = keepAliveLease.invalidate(jitCompleted: true)
+                Task { @MainActor in
                     LogManager.shared.addInfoLog("Debug process completed for \(bundleID ?? String(pid ?? 0))")
 
                     if doAutoQuitAfterEnablingJIT {
+                        await activityEnd?.value
                         exit(0)
                     }
                 }

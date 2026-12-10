@@ -16,8 +16,7 @@ struct SettingsView: View {
     @StateObject private var onDevicePairing = OnDevicePairingService.shared
     @AppStorage(UserDefaults.Keys.txmOverride) private var overrideTXMDetection = false
     @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
-    @AppStorage("keepAliveAudio") private var keepAliveAudio = true
-    @AppStorage("keepAliveLocation") private var keepAliveLocation = true
+    @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.silentAudio
     @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
     @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
     @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
@@ -103,28 +102,35 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(isOn: $keepAliveAudio) {
+                    Picker("Background Keep-Alive", selection: Binding(
+                        get: { keepAliveMethod },
+                        set: KeepAliveMethod.select
+                    )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Silent Audio")
-                            Text("Plays inaudible audio so iOS keeps the app running.")
+                            Text("Uses silent audio to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveAudio) { _, enabled in
-                        handleAudioKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.silentAudio)
 
-                    Toggle(isOn: $keepAliveLocation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Background Location")
-                            Text("Uses low-accuracy location to stay alive when an activity needs it.")
+                            Text("Uses low-accuracy location updates to keep work running when you leave StikDebug.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }
-                    .onChange(of: keepAliveLocation) { _, enabled in
-                        handleLocationKeepAliveChange(enabled)
-                    }
+                        .tag(KeepAliveMethod.backgroundLocation)
 
+                        if KeepAliveLiveActivity.isAvailable {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Live Activities")
+                                Text("Uses silent audio and shows progress on the Lock Screen and Dynamic Island when you leave StikDebug.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .tag(KeepAliveMethod.liveActivities)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 } header: {
                     Text("Background Keep-Alive")
                 }
@@ -299,25 +305,6 @@ struct SettingsView: View {
             txmLabel = processInfo.hasTXM ? "TXM" : "Non TXM"
         }
         return "Version \(appVersion) • iOS \(UIDevice.current.systemVersion) • \(txmLabel)"
-    }
-
-    private func handleAudioKeepAliveChange(_ enabled: Bool) {
-        if !enabled, !keepAliveLocation {
-            keepAliveLocation = true
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
-    }
-
-    private func handleLocationKeepAliveChange(_ enabled: Bool) {
-        if enabled {
-            BackgroundLocationManager.shared.requestAuthorizationIfNeeded()
-        } else if !keepAliveAudio {
-            keepAliveAudio = true
-        }
-        BackgroundAudioManager.shared.configurationDidChange()
-        BackgroundLocationManager.shared.configurationDidChange()
     }
 
     // MARK: - Business Logic

@@ -13,6 +13,7 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
     private var isRunning = false
     private var activityCount = 0
     private var isRequestingAuthorization = false
+    private var isInBackground = UIApplication.shared.applicationState == .background
 
     private override init() {
         super.init()
@@ -21,6 +22,10 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
         locationManager.distanceFilter = CLLocationDistanceMax
         locationManager.allowsBackgroundLocationUpdates = true
         locationManager.pausesLocationUpdatesAutomatically = false
+        NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackground(_:)),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(willEnterForeground(_:)),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
     }
 
     func configurationDidChange() {
@@ -39,9 +44,10 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
 
     func requestAuthorizationIfNeeded() {
         switch locationManager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
+        case .authorizedAlways:
             return
-        case .notDetermined:
+        case .authorizedWhenInUse, .notDetermined:
+            guard !isRequestingAuthorization else { return }
             isRequestingAuthorization = true
             locationManager.requestAlwaysAuthorization()
         case .denied, .restricted:
@@ -52,7 +58,7 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     private func refreshRunningState() {
-        let shouldRun = activityCount > 0 && UserDefaults.standard.bool(forKey: "keepAliveLocation")
+        let shouldRun = isInBackground && activityCount > 0 && KeepAliveMethod.current == .backgroundLocation
         guard shouldRun != isRunning else { return }
 
         isRunning = shouldRun
@@ -67,12 +73,22 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
         case .authorizedWhenInUse:
             locationManager.requestAlwaysAuthorization()
         case .notDetermined:
-            locationManager.requestAlwaysAuthorization()
+            requestAuthorizationIfNeeded()
         case .denied, .restricted:
             restoreAudioFallback()
         @unknown default:
             restoreAudioFallback()
         }
+    }
+
+    @objc private func didEnterBackground(_ notification: Notification) {
+        isInBackground = true
+        refreshRunningState()
+    }
+
+    @objc private func willEnterForeground(_ notification: Notification) {
+        isInBackground = false
+        refreshRunningState()
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -98,11 +114,8 @@ final class BackgroundLocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     private func restoreAudioFallback() {
-        let defaults = UserDefaults.standard
-        defaults.set(false, forKey: "keepAliveLocation")
-        defaults.set(true, forKey: "keepAliveAudio")
-        refreshRunningState()
-        BackgroundAudioManager.shared.configurationDidChange()
+        guard KeepAliveMethod.current == .backgroundLocation else { return }
+        KeepAliveMethod.select(.silentAudio)
 
         showAlert(
             title: "Location Access Refused".localized,

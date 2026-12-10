@@ -31,7 +31,7 @@ struct ConnectionDiagnosis: Equatable {
 
     var systemImage: String {
         switch problem {
-        case .pairingFile, .pairingRejected: return "doc.badge.xmark"
+        case .pairingFile, .pairingRejected: return "doc.badge.plus"
         case .invalidAddress: return "network"
         case .deviceLocked: return "lock.fill"
         case .developerMode: return "hammer.fill"
@@ -61,7 +61,7 @@ struct ConnectionDiagnosis: Equatable {
         switch problem {
         case .pairingFile, .pairingRejected:
             if #available(iOS 27.0, *) {
-                return String(localized: "Generate and place a new pairing file using Settings → Pair a Device in StikDebug.")
+                return String(localized: "Generate and place a new pairing file using Settings → Pair a Device.")
             }
             return String(localized: "Generate and place a new pairing file using iloader.")
         case .invalidAddress:

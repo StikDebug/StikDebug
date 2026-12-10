@@ -52,8 +52,7 @@ final class TunnelManager: ObservableObject {
         let targetIP = DeviceConnectionContext.targetIPAddress
         let pairingFileURL = PairingFileStore.prepareURL()
         guard FileManager.default.fileExists(atPath: pairingFileURL.path) else {
-            let error = ConnectionDiagnostics.annotate(NSError(domain: "StikDebug", code: -17, userInfo: [NSLocalizedDescriptionKey: "Pairing file not found."]), stage: .pairingFile, targetIP: targetIP)
-            finishStart(.failure(error), diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress), showErrorUI: showErrorUI)
+            finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
             return
         }
 
@@ -80,7 +79,11 @@ final class TunnelManager: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self.finishStart(result, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                if FileManager.default.fileExists(atPath: PairingFileStore.url.path) {
+                    self.finishStart(result, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                } else {
+                    self.finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
+                }
             }
         }
     }
@@ -125,6 +128,18 @@ final class TunnelManager: ObservableObject {
             isConnected = false
             handleStartFailure(error, showErrorUI: showErrorUI)
         }
+    }
+
+    private func finishMissingPairingFile(targetIP: String, showErrorUI: Bool) {
+        JITEnableContext.shared.stopSyslogRelay()
+        if LocationSimulationSession.shared.isActive {
+            LocationSimulationSession.shared.stop()
+            LocationSimulationCommandQueue.shared.async {
+                _ = clear_simulated_location()
+            }
+        }
+        let error = ConnectionDiagnostics.annotate(NSError(domain: "StikDebug", code: -17, userInfo: [NSLocalizedDescriptionKey: "Pairing file not found."]), stage: .pairingFile, targetIP: targetIP)
+        finishStart(.failure(error), diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress), showErrorUI: showErrorUI)
     }
 
     private func setConnectionNotice(_ notice: String?) {

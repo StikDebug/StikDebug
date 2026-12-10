@@ -255,11 +255,11 @@ struct MainTabView: View {
     }
 
     private func clearSimulatedLocation() {
+        LocationSimulationSession.shared.stop()
         LocationSimulationCommandQueue.shared.async {
             let code = clear_simulated_location()
             DispatchQueue.main.async {
                 if code == 0 {
-                    LocationSimulationSession.shared.stop()
                     LogManager.shared.addInfoLog("Cleared simulated location from URL")
                 } else {
                     showAlert(

@@ -1,0 +1,112 @@
+import ActivityKit
+import Foundation
+import UIKit
+
+enum KeepAliveLiveActivity {
+    typealias Work = KeepAliveActivityAttributes.Work
+    fileprivate typealias SystemActivity = Activity<KeepAliveActivityAttributes>
+
+    final class Session: NSObject {
+        fileprivate var content: ActivityContent<KeepAliveActivityAttributes.ContentState>
+        fileprivate var activity: SystemActivity?
+        var id: String? { activity?.id }
+
+        fileprivate init(content: ActivityContent<KeepAliveActivityAttributes.ContentState>) {
+            self.content = content
+            super.init()
+            let notifications = NotificationCenter.default
+            notifications.addObserver(self, selector: #selector(present(_:)),
+                                      name: UIApplication.willResignActiveNotification, object: nil)
+            notifications.addObserver(self, selector: #selector(dismiss(_:)),
+                                      name: UIApplication.willEnterForegroundNotification, object: nil)
+            notifications.addObserver(self, selector: #selector(dismiss(_:)),
+                                      name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+
+        @objc private func present(_ notification: Notification) {
+            guard activity == nil, KeepAliveLiveActivity.isEnabled else { return }
+            // ActivityKit requires the app to request the activity before entering the background.
+            do {
+                activity = try Activity.request(attributes: KeepAliveActivityAttributes(), content: content, pushType: nil)
+            } catch {
+                LogManager.shared.addWarningLog("Live Activity could not start: \(error.localizedDescription)")
+            }
+        }
+
+        @objc private func dismiss(_ notification: Notification) {
+            guard let activity else { return }
+            self.activity = nil
+            Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+
+        fileprivate func finish() -> SystemActivity? {
+            NotificationCenter.default.removeObserver(self)
+            defer { activity = nil }
+            return activity
+        }
+    }
+
+    static var isStandalone: Bool {
+        ProcessInfo.processInfo.environment["LC_HOME_PATH"] == nil
+    }
+
+    static var isAvailable: Bool {
+        guard isStandalone,
+              ActivityAuthorizationInfo().areActivitiesEnabled,
+              let extensionURL = Bundle.main.builtInPlugInsURL?.appendingPathComponent("KeepAliveWidget.appex") else { return false }
+        return FileManager.default.fileExists(atPath: extensionURL.path)
+    }
+
+    static var isEnabled: Bool {
+        KeepAliveMethod.current == .liveActivities && isAvailable
+    }
+
+    static func start(_ work: Work, detail: String? = nil, destination: String? = nil) -> Session? {
+        guard isEnabled else { return nil }
+
+        return Session(content: content(for: work, detail: detail, destination: destination))
+    }
+
+    static func update(_ activity: Session?, work: Work, detail: String? = nil, destination: String? = nil, isPaused: Bool? = nil) {
+        guard let session = activity else { return }
+        let content = content(for: work, detail: detail, destination: destination, isPaused: isPaused)
+        session.content = content
+        guard let activity = session.activity else { return }
+        let timestamp = Date.now
+        Task { await activity.update(content, timestamp: timestamp) }
+    }
+
+    @discardableResult
+    static func end(_ activity: Session?, completion: Work? = nil, detail: String? = nil) -> Task<Void, Never>? {
+        guard let activity = activity?.finish() else { return nil }
+        if let completion, completion.isComplete, let alertBody = completion.detail, isEnabled {
+            let finalContent = content(for: completion, detail: detail)
+            let alert = AlertConfiguration(title: "\(completion.title)", body: "\(alertBody)", sound: .default)
+            let timestamp = Date.now
+            return Task {
+                await activity.update(finalContent, alertConfiguration: alert, timestamp: timestamp)
+                try? await Task.sleep(for: .seconds(4))
+                await activity.end(finalContent, dismissalPolicy: .after(.now.addingTimeInterval(20)))
+            }
+        }
+        let finalContent = content(for: activity.content.state.work)
+        return Task {
+            await activity.end(finalContent, dismissalPolicy: .immediate)
+        }
+    }
+
+    static func endActiveSessions() {
+        guard isStandalone else { return }
+        for activity in SystemActivity.activities {
+            Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
+
+    private static func content(for work: Work, detail: String? = nil, destination: String? = nil, isPaused: Bool? = nil) -> ActivityContent<KeepAliveActivityAttributes.ContentState> {
+        ActivityContent(
+            state: .init(work: work, code: nil, detail: detail, destination: destination, isPaused: isPaused),
+            staleDate: work == .pairing ? .now.addingTimeInterval(300) : nil,
+            relevanceScore: work.isDebugging ? 1 : 0
+        )
+    }
+}

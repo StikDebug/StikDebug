@@ -152,6 +152,8 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
             return .result(value: "Select an app to enable JIT for.")
         }
 
+        let keepAliveLease = KeepAliveLiveActivity.isStandalone ? DebugKeepAliveLease() : nil
+        defer { keepAliveLease?.invalidate() }
         await ensureTunnel()
 
         var scriptData: Data? = nil
@@ -165,12 +167,15 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
         if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
             let name = scriptName ?? bundleID
             callback = { pid, debugProxyHandle, remoteServerHandle, semaphore in
+                var scriptSucceeded = false
                 let model = RunJSViewModel(
                     pid: Int(pid),
                     debugProxy: debugProxyHandle,
                     remoteServer: remoteServerHandle,
                     semaphore: semaphore
                 )
+                keepAliveLease?.scriptDidStart(model)
+                defer { keepAliveLease?.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput) }
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
                         name: .intentJSScriptReady,
@@ -178,8 +183,13 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
                         userInfo: ["model": model, "scriptData": sd, "scriptName": name]
                     )
                 }
-                do { try model.runScript(data: sd, name: name) }
-                catch {
+                do {
+                    scriptSucceeded = try model.runScript(
+                        data: sd,
+                        name: name,
+                        onOutput: KeepAliveLiveActivity.isEnabled ? keepAliveLease?.scriptDidLog : nil
+                    )
+                } catch {
                     semaphore.signal()
                     LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
                 }
@@ -194,6 +204,7 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
         let success = JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
 
         if success {
+            keepAliveLease?.invalidate(jitCompleted: true)
             LogManager.shared.addInfoLog("JIT enabled for \(target) via Shortcut")
             return .result(value: "Successfully enabled JIT for \(target).")
         } else {

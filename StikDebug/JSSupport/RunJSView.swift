@@ -17,7 +17,9 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
     var context: JSContext?
     @Published var logs: [String] = []
     @Published var scriptName: String = "Script"
-    @Published var executionInterrupted = false
+    private let interruptionLock = NSLock()
+    private var executionInterrupted = false
+    private(set) var activityOutput: String?
     var pid: Int
     var debugProxy: OpaquePointer?
     var remoteServer: OpaquePointer?
@@ -39,7 +41,21 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
         try runScript(data: Data(contentsOf: path), name: scriptName)
     }
     
-    func runScript(data: Data, name: String? = nil) throws {
+    func requestStop() {
+        interruptionLock.withLock {
+            executionInterrupted = true
+        }
+    }
+
+    private func checkForInterruption() -> Bool {
+        guard interruptionLock.withLock({ executionInterrupted }) else { return false }
+        raiseException("Script execution is interrupted by StikDebug.")
+        return true
+    }
+
+    @discardableResult
+    func runScript(data: Data, name: String? = nil, onOutput: ((String) -> Void)? = nil) throws -> Bool {
+        activityOutput = nil
         let displayName = name ?? "Script"
         DispatchQueue.main.async {
             self.scriptName = displayName
@@ -52,6 +68,7 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
         }
         
         let getPidFunction: @convention(block) () -> Int = {
+            guard !self.checkForInterruption() else { return 0 }
             return self.pid
         }
         
@@ -60,10 +77,7 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
                 self.context?.exception = JSValue(object: "Command should not be nil.", in: self.context!)
                 return ""
             }
-            if self.executionInterrupted {
-                self.context?.exception = JSValue(object: "Script execution is interrupted by StikDebug.", in: self.context!)
-                return ""
-            }
+            guard !self.checkForInterruption() else { return "" }
 
             let response = handleJSContextSendDebugCommand(self.context, commandStr, self.debugProxy) ?? ""
 
@@ -71,13 +85,24 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
             return response
         }
         
+        var lastActivityUpdate: ContinuousClock.Instant?
         let logFunction: @convention(block) (String) -> Void = { logStr in
+            guard !self.checkForInterruption() else { return }
+            if let onOutput, let preview = Self.activityPreview(logStr) {
+                self.activityOutput = preview
+                let now = ContinuousClock.now
+                if lastActivityUpdate.map({ $0.duration(to: now) >= .seconds(2) }) ?? true {
+                    lastActivityUpdate = now
+                    onOutput(preview)
+                }
+            }
             DispatchQueue.main.async {
                 self.logs.append(logStr)
             }
         }
         
         let prepareMemoryRegionFunction: @convention(block) (UInt64, UInt64) -> String = { startAddr, regionSize in
+            guard !self.checkForInterruption() else { return "" }
             return handleJITPageWrite(self.context, startAddr, regionSize, self.debugProxy) ?? ""
         }
         
@@ -86,10 +111,12 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
         }
         
         let hasTXMFunction: @convention(block) () -> Bool = {
+            guard !self.checkForInterruption() else { return false }
             return ProcessInfo.processInfo.hasTXM
         }
 
         let resumeAppFunction: @convention(block) () -> String = {
+            guard !self.checkForInterruption() else { return "" }
             return self.resumeTargetApp()
         }
 
@@ -102,18 +129,33 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
         context?.setObject(takeScreenshotFunction, forKeyedSubscript: "take_screenshot" as NSString)
         context?.setObject(logFunction, forKeyedSubscript: "log" as NSString)
         
-        context?.evaluateScript(scriptContent)
+        let result = checkForInterruption() ? nil : context?.evaluateScript(scriptContent)
+        let exception = context?.exception?.debugDescription
+        let succeeded = context != nil && exception == nil
+        if onOutput != nil, succeeded, let result,
+           result.isString || result.isNumber || result.isBoolean,
+           let value = result.toString(), let preview = Self.activityPreview(value) {
+            activityOutput = preview
+        }
         if let semaphore {
             semaphore.signal()
         }
 
         DispatchQueue.main.async {
-            if let exception = self.context?.exception {
-                self.logs.append(exception.debugDescription)
+            if let exception {
+                self.logs.append(exception)
             }
             self.logs.append("Script Execution Completed")
             self.logs.append("You are safe to close this window.")
         }
+        return succeeded
+    }
+
+    private static func activityPreview(_ text: String) -> String? {
+        let preview = String(text.unicodeScalars.prefix(160))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return preview.isEmpty ? nil : preview
     }
     
     @discardableResult
@@ -151,10 +193,7 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
     }
 
     private func captureScreenshot(named preferredName: String?) -> String {
-        if executionInterrupted {
-            raiseException("Script execution is interrupted by StikDebug.")
-            return ""
-        }
+        guard !checkForInterruption() else { return "" }
         guard let remoteServer else {
             raiseException("Screenshot capture is unavailable in the current session.")
             return ""

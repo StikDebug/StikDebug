@@ -306,13 +306,22 @@ private func nearestSpeedLimit(
 private func buildPlaybackSamples(
     from displayCoordinates: [CLLocationCoordinate2D],
     speedWays: [OpenStreetMapWay],
-    fallbackSpeedMetersPerSecond: CLLocationSpeed
-) -> [RoutePlaybackSample] {
+    fallbackSpeedMetersPerSecond: CLLocationSpeed,
+    onProgress: @Sendable (Int) async -> Void
+) async -> [RoutePlaybackSample] {
     guard let firstCoordinate = displayCoordinates.first else { return [] }
 
     var samples = [RoutePlaybackSample(coordinate: firstCoordinate, delayFromPrevious: 0)]
+    let segmentCount = displayCoordinates.count - 1
+    var lastReportedPercent = -1
 
-    for (start, end) in zip(displayCoordinates, displayCoordinates.dropFirst()) {
+    for (index, (start, end)) in zip(displayCoordinates, displayCoordinates.dropFirst()).enumerated() {
+        guard !Task.isCancelled else { return [] }
+        let percent = index * 100 / segmentCount
+        if percent != lastReportedPercent {
+            lastReportedPercent = percent
+            await onProgress(percent)
+        }
         let segmentDistance = CLLocation(latitude: start.latitude, longitude: start.longitude)
             .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
         guard segmentDistance > 0 else { continue }
@@ -335,18 +344,22 @@ private func buildPlaybackSamples(
         }
     }
 
+    await onProgress(100)
     return samples
 }
 
 private func prefetchRoutePlaybackSamples(
     displayCoordinates: [CLLocationCoordinate2D],
-    fallbackSpeedMetersPerSecond: CLLocationSpeed
+    fallbackSpeedMetersPerSecond: CLLocationSpeed,
+    onProgress: @Sendable (Int) async -> Void
 ) async -> [RoutePlaybackSample] {
     let speedWays = (try? await fetchOpenStreetMapWays(for: displayCoordinates)) ?? []
-    return buildPlaybackSamples(
+    guard !Task.isCancelled else { return [] }
+    return await buildPlaybackSamples(
         from: displayCoordinates,
         speedWays: speedWays,
-        fallbackSpeedMetersPerSecond: fallbackSpeedMetersPerSecond
+        fallbackSpeedMetersPerSecond: fallbackSpeedMetersPerSecond,
+        onProgress: onProgress
     )
 }
 
@@ -742,6 +755,7 @@ struct LocationSimulationView: View {
     @State private var isBusy = false
     @State private var isLoadingRoute = false
     @State private var isPrefetchingRouteSpeeds = false
+    @State private var routeSpeedPrefetchPercent: Int?
     @State private var isImportingCoordinates = false
     @State private var showAlert = false
     @State private var alertTitle = ""
@@ -837,6 +851,10 @@ struct LocationSimulationView: View {
             return "Calculating route…"
         }
         if isPrefetchingRouteSpeeds {
+            if let percent = routeSpeedPrefetchPercent {
+                let progress = (Double(percent) / 100).formatted(.percent.precision(.fractionLength(0)))
+                return "Matching road speeds… \(progress)"
+            }
             return "Prefetching road speeds…"
         }
         if routePlan != nil {
@@ -990,6 +1008,13 @@ struct LocationSimulationView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .locationTunnelConnected).receive(on: DispatchQueue.main)) { notification in
             locationConnectionNotice = notification.object as? String
+        }
+        .onChange(of: simulationSession.isActive) { _, isActive in
+            guard !isActive else { return }
+            simulatedCoordinate = nil
+            cancelRoutePlayback(resetMarker: true)
+            endBackgroundTask()
+            locationConnectionNotice = nil
         }
         .task(id: locationConnectionNotice) {
             guard locationConnectionNotice != nil else { return }
@@ -1252,17 +1277,32 @@ struct LocationSimulationView: View {
 
         let requestID = UUID()
         routeRequestID = requestID
+        prefetchRouteSpeeds(for: displayCoordinates, fallbackSpeed: fallbackSpeed, requestID: requestID)
+    }
+
+    private func prefetchRouteSpeeds(
+        for displayCoordinates: [CLLocationCoordinate2D],
+        fallbackSpeed: CLLocationSpeed,
+        requestID: UUID
+    ) {
+        routeSpeedPrefetchTask?.cancel()
+        routeSpeedPrefetchPercent = nil
         isPrefetchingRouteSpeeds = true
         routeSpeedPrefetchTask = Task.detached(priority: .utility) {
             let playbackSamples = await prefetchRoutePlaybackSamples(
                 displayCoordinates: displayCoordinates,
                 fallbackSpeedMetersPerSecond: fallbackSpeed
-            )
-            guard !Task.isCancelled else { return }
+            ) { percent in
+                await MainActor.run {
+                    guard !Task.isCancelled, routeRequestID == requestID else { return }
+                    routeSpeedPrefetchPercent = percent
+                }
+            }
             await MainActor.run {
-                guard routeRequestID == requestID else { return }
+                guard !Task.isCancelled, routeRequestID == requestID else { return }
                 routePlaybackSamples = playbackSamples
                 isPrefetchingRouteSpeeds = false
+                routeSpeedPrefetchTask = nil
             }
         }
     }
@@ -1312,7 +1352,10 @@ struct LocationSimulationView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
-            if isLoadingRoute || isPrefetchingRouteSpeeds {
+            if isPrefetchingRouteSpeeds, let percent = routeSpeedPrefetchPercent {
+                ProgressView(value: Double(percent), total: 100)
+                    .controlSize(.small)
+            } else if isLoadingRoute || isPrefetchingRouteSpeeds {
                 ProgressView()
                     .controlSize(.small)
             } else if let routeSummaryText {
@@ -1537,35 +1580,18 @@ struct LocationSimulationView: View {
                     expectedTravelTime: route.expectedTravelTime
                 )
 
-                await MainActor.run {
-                    guard routeRequestID == requestID else { return }
-                    self.setRoutePlan(routePlan)
-                    isLoadingRoute = false
-                    isPrefetchingRouteSpeeds = true
-                    if let routePolyline {
-                        position = .rect(routePolyline.boundingMapRect)
-                    }
-                }
-
                 let fallbackSpeed = route.expectedTravelTime > 0
                     ? route.distance / route.expectedTravelTime
                     : 13.4
 
                 await MainActor.run {
-                    guard routeRequestID == requestID else { return }
-                    routeSpeedPrefetchTask?.cancel()
-                    routeSpeedPrefetchTask = Task.detached(priority: .utility) {
-                        let playbackSamples = await prefetchRoutePlaybackSamples(
-                            displayCoordinates: displayCoordinates,
-                            fallbackSpeedMetersPerSecond: fallbackSpeed
-                        )
-                        guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            guard routeRequestID == requestID else { return }
-                            routePlaybackSamples = playbackSamples
-                            isPrefetchingRouteSpeeds = false
-                        }
+                    guard !Task.isCancelled, routeRequestID == requestID else { return }
+                    self.setRoutePlan(routePlan)
+                    isLoadingRoute = false
+                    if let routePolyline {
+                        position = .rect(routePolyline.boundingMapRect)
                     }
+                    prefetchRouteSpeeds(for: displayCoordinates, fallbackSpeed: fallbackSpeed, requestID: requestID)
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -1593,6 +1619,8 @@ struct LocationSimulationView: View {
             for sample in routePlaybackSamples.dropFirst() {
                 try? await Task.sleep(for: .seconds(sample.delayFromPrevious))
                 guard !Task.isCancelled,
+                      await LocationSimulationSession.shared.waitUntilPlaying(routeID),
+                      !Task.isCancelled,
                       LocationSimulationSession.shared.isCurrentRoute(routeID) else {
                     return
                 }
@@ -1623,6 +1651,7 @@ struct LocationSimulationView: View {
                 }
             }
 
+            guard await LocationSimulationSession.shared.waitUntilPlaying(routeID), !Task.isCancelled else { return }
             await MainActor.run {
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
                 routePlaybackTask = nil

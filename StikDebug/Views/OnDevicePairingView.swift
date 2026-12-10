@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct OnDevicePairingView: View {
     @ObservedObject var service: OnDevicePairingService
@@ -77,14 +78,16 @@ struct OnDevicePairingView: View {
                     }
                 }
                 Section {
+                    if #available(iOS 27.0, *) {
+                        Button(action: openPairingSettings) {
+                            Label("Open Settings", systemImage: "gear")
+                        }
+                    }
                     guideStep(1, "Open Settings on the device being paired.")
-                    guideStep(2, "Go to Privacy & Security › Developer Mode.")
+                    guideStep(2, "Navigate to Privacy & Security → Developer Mode.")
                     guideStep(3, "Tap Pair with \(service.hostname).")
-                    guideStep(4, "Enter the code shown by StikDebug or in its notification.")
                 } header: {
                     Text("On the iPhone or iPad")
-                } footer: {
-                    Text("For this device, StikDebug stays active while you open Settings. For another device, keep this screen open to see its code.")
                 }
             }
             cancelSection
@@ -97,26 +100,6 @@ struct OnDevicePairingView: View {
                          ? "Pairing with \(service.selectedAppleTVName ?? "Apple TV")…"
                          : "Confirming the iPhone or iPad pairing…")
                 }
-            }
-            cancelSection
-
-        case .pin(let pin):
-            Section {
-                VStack(spacing: 14) {
-                    Text(service.mode == .localDevice
-                         ? "Enter this code in Settings on this device"
-                         : "Enter this code on the other device")
-                        .font(.headline)
-                        .multilineTextAlignment(.center)
-                    Text(pin)
-                        .font(.system(size: 44, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .tracking(6)
-                        .textSelection(.enabled)
-                    ProgressView()
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
             }
             cancelSection
 
@@ -186,6 +169,20 @@ struct OnDevicePairingView: View {
             Section {
                 Button("Try Again") {
                     service.reset()
+                }
+            }
+        }
+    }
+
+    private func openPairingSettings() {
+        Task { @MainActor in
+            let destinations = [
+                "App-prefs:",
+                UIApplication.openSettingsURLString
+            ]
+            for destination in destinations {
+                if let url = URL(string: destination), await UIApplication.shared.open(url) {
+                    return
                 }
             }
         }

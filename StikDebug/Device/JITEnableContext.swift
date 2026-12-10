@@ -365,7 +365,7 @@ final class JITEnableContext {
         let pairingFileURL = url ?? PairingFileStore.prepareURL()
 
         guard FileManager.default.fileExists(atPath: pairingFileURL.path) else {
-            throw makeError("Pairing file not found!", code: -17)
+            throw makeError("Pairing file not found.", code: -17)
         }
 
         var pairingFile: OpaquePointer?
@@ -509,6 +509,12 @@ final class JITEnableContext {
     func ensureTunnel() throws {
         if adapter == nil || handshake == nil {
             try startTunnel()
+        } else if !FileManager.default.fileExists(atPath: PairingFileStore.prepareURL().path) {
+            throw ConnectionDiagnostics.annotate(
+                makeError("Pairing file not found.", code: -17),
+                stage: .pairingFile,
+                targetIP: DeviceConnectionContext.targetIPAddress
+            )
         }
     }
 
