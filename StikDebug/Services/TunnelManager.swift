@@ -82,7 +82,7 @@ final class TunnelManager: ObservableObject {
 
             DispatchQueue.main.async {
                 if FileManager.default.fileExists(atPath: PairingFileStore.url.path) {
-                    self.finishStart(result, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                    self.finishStart(result, targetIP: targetIP, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
                 } else {
                     self.finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
                 }
@@ -107,7 +107,8 @@ final class TunnelManager: ObservableObject {
         }
     }
 
-    private func finishStart(_ result: Result<Void, NSError>, diagnosis: ConnectionDiagnosis?, notice: String? = nil, showErrorUI: Bool) {
+    private func finishStart(_ result: Result<Void, NSError>, targetIP: String, diagnosis: ConnectionDiagnosis?,
+                             notice: String? = nil, showErrorUI: Bool) {
         isStarting = false
         if restartPending {
             restartPending = false
@@ -117,6 +118,7 @@ final class TunnelManager: ObservableObject {
 
         switch result {
         case .success:
+            DeviceConnectionContext.recordSuccessfulLoopbackConnection(to: targetIP)
             lastError = nil
             lastDiagnosis = nil
             hasConnectedThisSession = true
@@ -143,7 +145,9 @@ final class TunnelManager: ObservableObject {
             }
         }
         let error = ConnectionDiagnostics.annotate(NSError(domain: "StikDebug", code: -17, userInfo: [NSLocalizedDescriptionKey: "Pairing file not found."]), stage: .pairingFile, targetIP: targetIP)
-        finishStart(.failure(error), diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress), showErrorUI: showErrorUI)
+        finishStart(.failure(error), targetIP: targetIP,
+                    diagnosis: ConnectionDiagnosis(problem: .pairingFile, isLocal: targetIP == DeviceConnectionContext.defaultTargetIPAddress),
+                    showErrorUI: showErrorUI)
     }
 
     private func setConnectionNotice(_ notice: String?) {

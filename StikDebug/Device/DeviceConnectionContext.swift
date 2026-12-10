@@ -19,4 +19,10 @@ enum DeviceConnectionContext {
         }
         return stored
     }
+
+    static func recordSuccessfulLoopbackConnection(to targetIP: String) {
+        let key = UserDefaults.Keys.hasConnectedThroughLoopbackVPN
+        guard targetIP == defaultTargetIPAddress, !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+    }
 }

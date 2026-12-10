@@ -54,21 +54,22 @@ StikDebug enables **JIT** for sideloaded apps on iOS 17.4+ without needing a com
 - StikDebug installed (via AltSource, direct .ipa, or self-built)
 - A valid **pairing file** (.plist / .mobiledevicepairing) for your device
 - SideStore / AltStore / similar sideload tool (for app refreshing)
-- A loopback VPN such as [LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044)
+- [sing-box MT](https://apps.apple.com/app/sing-box-mt/id6785326793) with the [Loopback profile](https://github.com/CelloSerenity/sing-box-MT-loopback/tree/main)
 
 ### Steps
 1. **Obtain a pairing file**  
    - Detailed guide: [Pairing File Instructions](PAIRING.md) (or ask in Discord).
 
 2. **Set up VPN**  
-   - Launch LocalDevVPN and enable the VPN.
+   - In StikDebug, open **Settings → Set Up Loopback VPN** to download sing-box MT and import the profile.
+   - In sing-box MT, select **Loopback** and tap **Play**. Allow iOS to add the VPN configuration if prompted, then return to StikDebug.
 
-4. **Enable JIT for an app**  
+3. **Enable JIT for an app**
    - Launch StikDebug and tap the `Enable JIT` button.
    - Select your sideloaded app from the list in StikDebug.  
 
 **Troubleshooting**  
-- "Connection dropped" or loopback errors → Check iOS version compatibility / beta warnings.  
+- Loopback VPN errors → Check that the **Loopback** profile is selected and running in sing-box MT.
 - Heartbeat errors → Ensure that the VPN is on and that you are connected to Wi-Fi. It may be a pairing file issue.
 - Pairing file issues → Replace file with device unlocked & trusted.  
 - Still stuck? Join the [Discord](https://discord.gg/ZnNcrRT3M8) with logs/screenshots.

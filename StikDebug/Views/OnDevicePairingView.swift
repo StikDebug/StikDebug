@@ -252,7 +252,7 @@ private struct PairingFilePlacementView: View {
                     Text("Choose an App")
                 } footer: {
                     Text(target == nil
-                         ? "LocalDevVPN must be enabled. Only apps with known Remote Pairing file destinations are listed. The selected app must allow access to its Documents folder."
+                         ? "Start the Loopback profile in sing-box MT. Only apps with known Remote Pairing file destinations are listed. The selected app must allow access to its Documents folder."
                          : "Keep both devices on the same Wi-Fi network. Apps are read from the paired device. The selected app must allow access to its Documents folder.")
                 }
                 if let placingApp {

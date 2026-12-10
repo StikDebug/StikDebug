@@ -21,8 +21,8 @@ struct ConnectionDiagnosis: Equatable {
         case .developerService: return String(localized: "Developer service unavailable")
         case .cellular: return String(localized: "Enable Airplane Mode")
         case .networkUnavailable: return String(localized: "Disable Airplane Mode")
-        case .noVPN: return String(localized: "Connect LocalDevVPN")
-        case .vpnUnresponsive: return String(localized: "LocalDevVPN is unavailable")
+        case .noVPN: return String(localized: "Start the Loopback VPN")
+        case .vpnUnresponsive: return String(localized: "Loopback VPN is unavailable")
         case .serviceUnreachable: return String(localized: "Device isn’t reachable")
         case .connectionRefused: return String(localized: "Connection refused")
         case .unknown: return String(localized: "Couldn’t connect to the device")
@@ -51,7 +51,7 @@ struct ConnectionDiagnosis: Equatable {
         switch problem {
         case .cellular: return "Cellular"
         case .networkUnavailable: return "No Wi-Fi or cellular connection"
-        case .noVPN: return "LocalDevVPN disconnected"
+        case .noVPN: return "Loopback VPN disconnected"
         case .unknown: return nil
         default: return title
         }
@@ -73,16 +73,16 @@ struct ConnectionDiagnosis: Equatable {
         case .developerService:
             return String(localized: "Check that Developer Mode is enabled. Try reconnecting; if the service is still unavailable, redownload the developer disk image in Settings.")
         case .cellular:
-            return String(localized: "Keep LocalDevVPN connected. Enable Airplane Mode by swiping down from the top-right corner of your screen and tapping the airplane icon, then return here.")
+            return String(localized: "Keep the Loopback VPN connected. Enable Airplane Mode by swiping down from the top-right corner of your screen and tapping the airplane icon, then return here.")
         case .networkUnavailable:
             return String(localized: "Disable Airplane Mode by swiping down from the top-right corner of your screen and tapping the airplane icon, then return here.")
         case .noVPN:
-            return String(localized: "Connect LocalDevVPN, then return to StikDebug and try again.")
+            return String(localized: "In sing-box MT, select Loopback and tap Play, then return here.")
         case .vpnUnresponsive:
-            return String(localized: "Connect the VPN, then return here.")
+            return String(localized: "Check that the Loopback profile is selected and running in sing-box MT, then return here.")
         case .serviceUnreachable:
             return isLocal
-                ? String(localized: "The device’s pairing service isn’t reachable. Check Remote Pairing Port in Settings. If it still fails, restart the device and reconnect LocalDevVPN.")
+                ? String(localized: "The device’s pairing service isn’t reachable. Check Remote Pairing Port in Settings. If it still fails, restart the device and start the Loopback profile in sing-box MT again.")
                 : String(localized: "Check Target Device IP and Remote Pairing Port in Settings, and make sure the target device is reachable on your network.")
         case .connectionRefused:
             return String(localized: "Restart the target device, then try again.")
@@ -119,10 +119,10 @@ enum ConnectionDiagnostics {
         let port = (error.userInfo["ConnectionPort"] as? Int).flatMap(UInt16.init(exactly:))
         let conditions = isLocal ? networkConditions() : nil
         let usesCellular = conditions.map { $0.cellular && !$0.wifi } ?? false
-        let interfaces = isLocal ? activeTunnelAddresses() : nil
-        let loopback = interfaces.map { !$0.isEmpty && testLoopback(targetIP: target, interfaces: $0) }
         let reachable = port.map { testService(targetIP: target, port: $0) }
-        return assessment(isLocal: isLocal, cellular: usesCellular, hasVPN: interfaces.map { !$0.isEmpty }, loopback: loopback, reachable: reachable, networkUnavailable: conditions.map { !$0.wifi && !$0.cellular } ?? false)
+        let hasVPN = isLocal ? hasActiveTunnel() : nil
+        let loopback = hasVPN == true && reachable != true ? testLoopback(targetIP: target) : nil
+        return assessment(isLocal: isLocal, cellular: usesCellular, hasVPN: hasVPN, loopback: loopback, reachable: reachable, networkUnavailable: conditions.map { !$0.wifi && !$0.cellular } ?? false)
     }
 
     static func knownProblem(_ error: NSError) -> ConnectionDiagnosis.Problem? {
@@ -187,11 +187,10 @@ enum ConnectionDiagnostics {
         return queue.sync { conditions }
     }
 
-    private static func activeTunnelAddresses() -> Set<in_addr_t>? {
+    private static func hasActiveTunnel() -> Bool? {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0 else { return nil }
         defer { freeifaddrs(first) }
-        var addresses: Set<in_addr_t> = []
         var current = first
         while let interface = current {
             defer { current = interface.pointee.ifa_next }
@@ -199,51 +198,72 @@ enum ConnectionDiagnostics {
                   interface.pointee.ifa_flags & UInt32(IFF_UP) != 0,
                   let address = interface.pointee.ifa_addr,
                   address.pointee.sa_family == UInt8(AF_INET) else { continue }
-            addresses.insert(UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr.s_addr)
+            return true
         }
-        return addresses
+        return false
     }
 
-    private static func testLoopback(targetIP: String, interfaces: Set<in_addr_t>) -> Bool {
-        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var local = sockaddr_in()
-        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        local.sin_family = UInt8(AF_INET)
-        let bindResult = withUnsafePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    private static func testLoopback(targetIP: String) -> Bool {
+        // The sing-box loopback route redirects TCP to the connection's source address.
+        guard let listener = try? NWListener(using: .tcp) else { return false }
+        let queue = DispatchQueue(label: "com.stik.connectionLoopbackCheck")
+        let completion = DispatchSemaphore(value: 0)
+        let nonce = Data(UUID().uuidString.utf8)
+        var outgoing: NWConnection?
+        var incoming: NWConnection?
+        var verified = false
+
+        listener.newConnectionHandler = { connection in
+            guard incoming == nil else {
+                connection.cancel()
+                return
+            }
+            incoming = connection
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: nonce.count, maximumLength: nonce.count) { data, _, _, _ in
+                verified = data == nonce
+                completion.signal()
             }
         }
-        guard bindResult == 0 else { return false }
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let portResult = withUnsafeMutablePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                guard let port = listener.port else {
+                    completion.signal()
+                    return
+                }
+                let connection = NWConnection(host: NWEndpoint.Host(targetIP), port: port, using: .tcp)
+                outgoing = connection
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        connection.send(content: nonce, completion: .contentProcessed { error in
+                            if error != nil { completion.signal() }
+                        })
+                    case .failed:
+                        completion.signal()
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: queue)
+            case .failed:
+                completion.signal()
+            default:
+                break
+            }
         }
-        guard portResult == 0 else { return false }
-        var peer = sockaddr_in()
-        peer.sin_len = local.sin_len
-        peer.sin_family = local.sin_family
-        peer.sin_port = local.sin_port
-        guard targetIP.withCString({ inet_pton(AF_INET, $0, &peer.sin_addr) }) == 1 else { return false }
-        let connectResult = withUnsafePointer(to: &peer) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, length) }
+        listener.start(queue: queue)
+        _ = completion.wait(timeout: .now() + 1)
+        return queue.sync {
+            outgoing?.stateUpdateHandler = nil
+            outgoing?.cancel()
+            incoming?.cancel()
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+            return verified
         }
-        guard connectResult == 0 else { return false }
-        let addressResult = withUnsafeMutablePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
-        }
-        guard addressResult == 0, interfaces.contains(local.sin_addr.s_addr) else { return false }
-        // LocalDevVPN swaps IP addresses without swapping ports; equal ports return the packet to this socket.
-        let nonce = Data(UUID().uuidString.utf8)
-        guard nonce.withUnsafeBytes({ send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }) == nonce.count else { return false }
-        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        guard poll(&descriptor, 1, 1000) > 0, descriptor.revents & Int16(POLLIN) != 0 else { return false }
-        var buffer = [UInt8](repeating: 0, count: 128)
-        let count = buffer.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
-        guard count == nonce.count else { return false }
-        return Data(buffer.prefix(count)) == nonce
     }
 
     private static func testService(targetIP: String, port: UInt16) -> Bool {

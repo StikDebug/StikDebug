@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var remotePairingPortInput = ""
     @State private var automaticPortPlaceholder = "Discovering…"
     @State private var isShowingPairingFilePicker = false
+    @State private var isShowingLoopbackVPNSetup = false
     @State private var isImportingFile = false
     @State private var pairingImportMessage: (text: String, isError: Bool)?
     @State private var showDDIConfirmation = false
@@ -206,8 +207,10 @@ struct SettingsView: View {
                     Link(destination: SettingsLinks.pairingFileGuide) {
                         Label("Pairing File Guide", systemImage: "questionmark.circle")
                     }
-                    Button(action: connectLocalDevVPN) {
-                        Label("Connect LocalDevVPN", systemImage: "network")
+                    Button {
+                        isShowingLoopbackVPNSetup = true
+                    } label: {
+                        Label("Set Up Loopback VPN", systemImage: "network")
                     }
                     Link(destination: SettingsLinks.discord) {
                         Label("Discord Support", systemImage: "bubble.left.and.bubble.right")
@@ -224,6 +227,9 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .background(KeyboardTapDismissal())
             .scrollDismissesKeyboard(.interactively)
+        }
+        .sheet(isPresented: $isShowingLoopbackVPNSetup) {
+            LoopbackVPNSetupView()
         }
         .onAppear {
             targetDeviceIPInput = targetDeviceIP
@@ -414,15 +420,37 @@ private struct KeyboardTapDismissal: UIViewRepresentable {
     }
 }
 
-func connectLocalDevVPN() {
-    let callbackScheme = ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
-        ? "livecontainer"
-        : "stikdebug"
-    guard let url = URL(string: "localdevvpn://enable?scheme=\(callbackScheme)") else { return }
-    UIApplication.shared.open(url, options: [:]) { opened in
-        if !opened {
-            DispatchQueue.main.async {
-                UIApplication.shared.open(URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!)
+struct LoopbackVPNSetupView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    private let appStoreURL = URL(string: "https://apps.apple.com/app/sing-box-mt/id6785326793")!
+    private let profileURL = URL(string: "sing-box://import-remote-profile?url=https://raw.githubusercontent.com/CelloSerenity/sing-box-MT-loopback/refs/heads/main/local.json#Loopback")!
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Link(destination: appStoreURL) {
+                        Label("Download sing-box MT", systemImage: "arrow.down.app")
+                    }
+                    Button {
+                        openURL(profileURL) { accepted in
+                            if !accepted { openURL(appStoreURL) }
+                        }
+                    } label: {
+                        Label("Import Loopback Profile", systemImage: "square.and.arrow.down")
+                    }
+                } footer: {
+                    Text("Import the profile once. In sing-box MT, select Loopback and tap Play, then return to StikDebug.")
+                }
+            }
+            .navigationTitle("Loopback VPN Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
     }

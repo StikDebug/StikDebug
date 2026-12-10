@@ -2,8 +2,11 @@ import SwiftUI
 import UIKit
 
 struct DeviceConnectionStatusView: View {
+    @Environment(\.openURL) private var openURL
     @ObservedObject private var tunnel = TunnelManager.shared
+    @AppStorage(UserDefaults.Keys.hasConnectedThroughLoopbackVPN) private var hasConnectedThroughLoopbackVPN = false
     @State private var didCopy = false
+    @State private var isShowingLoopbackVPNSetup = false
     var isReadingApps = false
     var hasConfirmedApps = true
     var errorMessage: String?
@@ -50,15 +53,16 @@ struct DeviceConnectionStatusView: View {
             VStack(alignment: .leading, spacing: 4) {
                 diagnosisSummary
                 if !isWorking, diagnosis?.canConnectVPN == true {
-                    Button(action: connectLocalDevVPN) {
-                        Text("Tap here to connect the VPN")
+                    Button {
+                        openLoopbackVPN()
+                    } label: {
+                        Text(hasConnectedThroughLoopbackVPN ? "Open sing-box MT" : "Loopback VPN Setup")
                             .font(.subheadline)
                             .foregroundStyle(.tint)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityHint("Opens LocalDevVPN")
                 }
                 if !isWorking, tunnel.isConnected, errorMessage == nil, let notice = tunnel.connectionNotice {
                     Text(notice)
@@ -92,9 +96,22 @@ struct DeviceConnectionStatusView: View {
                 }
             }
         }
+        .sheet(isPresented: $isShowingLoopbackVPNSetup) {
+            LoopbackVPNSetupView()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             tunnel.refreshDiagnosis()
         }
         .onChange(of: errorDetail) { _, _ in didCopy = false }
+    }
+
+    private func openLoopbackVPN() {
+        guard hasConnectedThroughLoopbackVPN else {
+            isShowingLoopbackVPNSetup = true
+            return
+        }
+        openURL(URL(string: "sing-box://")!) { accepted in
+            if !accepted { isShowingLoopbackVPNSetup = true }
+        }
     }
 }
