@@ -550,7 +550,10 @@ final class OnDevicePairingService: ObservableObject {
 
     private func startPairingActivity() {
         endBackgroundTask()
-        pairingActivity = KeepAliveLiveActivity.start(.pairingSetup)
+        pairingActivity = KeepAliveLiveActivity.start(
+            .pairingSetup,
+            detail: String(localized: "In Settings, go to Privacy & Security → Developer Mode. Then tap “Pair with \(hostname)”.")
+        )
         if KeepAliveLiveActivity.isEnabled {
             backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "StikDebugPairing") { [weak self] in
                 self?.endBackgroundTask()

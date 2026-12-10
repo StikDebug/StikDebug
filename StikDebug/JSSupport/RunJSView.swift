@@ -20,6 +20,8 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
     private let interruptionLock = NSLock()
     private var executionInterrupted = false
     private(set) var activityOutput: String?
+    private(set) var didConfirmDetach = false
+    private(set) var attachUnconfirmed = false
     var pid: Int
     var debugProxy: OpaquePointer?
     var remoteServer: OpaquePointer?
@@ -56,6 +58,8 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
     @discardableResult
     func runScript(data: Data, name: String? = nil, onOutput: ((String) -> Void)? = nil) throws -> Bool {
         activityOutput = nil
+        didConfirmDetach = false
+        attachUnconfirmed = false
         let displayName = name ?? "Script"
         DispatchQueue.main.async {
             self.scriptName = displayName
@@ -80,8 +84,15 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
             guard !self.checkForInterruption() else { return "" }
 
             let response = handleJSContextSendDebugCommand(self.context, commandStr, self.debugProxy) ?? ""
-
-
+            if commandStr.hasPrefix("vAttach;") {
+                self.didConfirmDetach = false
+                self.attachUnconfirmed = !JITEnableContext.isConfirmedDebugAttach(response)
+                if self.attachUnconfirmed {
+                    self.raiseException(DebugSessionFailure.attach.localizedDescription)
+                }
+            } else if commandStr == "D", response == "OK" {
+                self.didConfirmDetach = true
+            }
             return response
         }
         

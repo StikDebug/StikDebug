@@ -4,7 +4,8 @@ import Foundation
 struct KeepAliveActivityAttributes: ActivityAttributes {
     enum Work: String, Codable, Hashable {
         case pairing, pairingSetup, pairingDevice, pairingConfirmation, appleTVCode, paired
-        case jit, script, stoppingScript, finishingJIT, jitComplete, scriptFinished, scriptFailed, scriptStopped
+        case jit, script, stoppingScript, finishingJIT, jitComplete, jitFailed, attachFailed, detachFailed
+        case scriptFinished, scriptFailed, scriptStopped
         case location, route
 
         var title: String {
@@ -18,6 +19,9 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
             case .stoppingScript: return String(localized: "Stopping Script")
             case .finishingJIT: return String(localized: "Finishing JIT")
             case .jitComplete: return String(localized: "JIT request complete")
+            case .jitFailed: return String(localized: "JIT failed")
+            case .attachFailed: return String(localized: "Debugger attach unconfirmed")
+            case .detachFailed: return String(localized: "Detach unconfirmed")
             case .scriptFinished: return String(localized: "Script finished")
             case .scriptFailed: return String(localized: "Script failed")
             case .scriptStopped: return String(localized: "Script stopped")
@@ -30,7 +34,7 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
             switch self {
             case .pairing, .pairingSetup, .pairingDevice, .pairingConfirmation, .appleTVCode: return "link"
             case .paired, .jitComplete, .scriptFinished: return "checkmark.circle.fill"
-            case .scriptFailed: return "exclamationmark.circle.fill"
+            case .jitFailed, .attachFailed, .detachFailed, .scriptFailed: return "exclamationmark.circle.fill"
             case .jit, .finishingJIT: return "bolt.fill"
             case .script, .stoppingScript: return "terminal.fill"
             case .scriptStopped: return "stop.circle.fill"
@@ -47,7 +51,7 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
                 return String(localized: "Follow the prompts in Settings. Enter your device passcode there if asked.")
             case .appleTVCode:
                 return String(localized: "Enter the code shown on your Apple TV in StikDebug.")
-            case .paired, .scriptFailed, .scriptStopped:
+            case .paired, .jitFailed, .attachFailed, .detachFailed, .scriptFailed, .scriptStopped:
                 return String(localized: "Return to StikDebug.")
             case .jitComplete, .scriptFinished:
                 return String(localized: "You can now use the app.")
@@ -58,18 +62,22 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
 
         var isComplete: Bool {
             switch self {
-            case .paired, .jitComplete, .scriptFinished, .scriptFailed, .scriptStopped: return true
+            case .paired, .jitComplete, .jitFailed, .attachFailed, .detachFailed, .scriptFinished, .scriptFailed, .scriptStopped: return true
             default: return false
             }
         }
 
         var isDebugging: Bool {
             switch self {
-            case .jit, .script, .stoppingScript, .finishingJIT, .jitComplete, .scriptFinished, .scriptFailed, .scriptStopped:
+            case .jit, .script, .stoppingScript, .finishingJIT, .jitComplete, .jitFailed, .attachFailed, .detachFailed, .scriptFinished, .scriptFailed, .scriptStopped:
                 return true
             default:
                 return false
             }
+        }
+
+        var hasFailed: Bool {
+            self == .jitFailed || self == .attachFailed || self == .detachFailed || self == .scriptFailed
         }
     }
 

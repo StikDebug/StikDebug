@@ -229,10 +229,21 @@ final class PairedDeviceDiscovery: NSObject, NetServiceBrowserDelegate, NetServi
 }
 
 typealias LogFunc = (String?) -> Void
-typealias DebugAppCallback = (_ pid: Int32, _ debugProxy: OpaquePointer?, _ remoteServer: OpaquePointer?, _ semaphore: DispatchSemaphore) -> Void
+typealias DebugAppCallback = (_ pid: Int32, _ debugProxy: OpaquePointer?, _ remoteServer: OpaquePointer?, _ semaphore: DispatchSemaphore) -> Bool
 typealias SyslogLineHandler = (String) -> Void
 typealias SyslogErrorHandler = (NSError?) -> Void
 
+enum DebugSessionFailure: LocalizedError, Equatable {
+    case attach
+    case detach
+
+    var errorDescription: String? {
+        switch self {
+        case .attach: return String(localized: "The debugger could not confirm attachment to the app.")
+        case .detach: return String(localized: "The debugger could not confirm that it detached from the app.")
+        }
+    }
+}
 final class JITEnableContext {
     static let shared = JITEnableContext()
 
@@ -810,7 +821,7 @@ final class JITEnableContext {
         remoteServer: OpaquePointer,
         logger: LogFunc?,
         callback: DebugAppCallback?
-    ) {
+    ) throws {
         debug_proxy_send_ack(debugProxy)
         debug_proxy_send_ack(debugProxy)
 
@@ -842,8 +853,9 @@ final class JITEnableContext {
             }
 
             let semaphore = DispatchSemaphore(value: 0)
-            callback(pid, debugProxy, remoteServer, semaphore)
+            let didConfirmDetach = callback(pid, debugProxy, remoteServer, semaphore)
             semaphore.wait()
+            if didConfirmDetach { return }
 
             var breakByte: UInt8 = 0x03
             if let ffiError = debug_proxy_send_raw(debugProxy, &breakByte, 1) {
@@ -853,25 +865,35 @@ final class JITEnableContext {
         } else {
             let attachCommand = "vAttach;\(String(UInt32(pid), radix: 16))"
             do {
-                let response = try sendDebugCommand(attachCommand, debugProxy: debugProxy) ?? "<nil>"
-                emitLog("Attach response: \(response)", logger: logger)
+                let response = try sendDebugCommand(attachCommand, debugProxy: debugProxy)
+                emitLog("Attach response: \(response ?? "<nil>")", logger: logger)
+                guard Self.isConfirmedDebugAttach(response) else { throw DebugSessionFailure.attach }
             } catch {
                 emitLog(error.localizedDescription, logger: logger)
+                throw DebugSessionFailure.attach
             }
         }
 
         do {
             let response = try sendDebugCommand("D", debugProxy: debugProxy)
-            if let response {
-                emitLog("Detach response: \(response)", logger: logger)
-            }
+            emitLog("Detach response: \(response ?? "<nil>")", logger: logger)
+            guard response == "OK" else { throw DebugSessionFailure.detach }
         } catch {
             emitLog(error.localizedDescription, logger: logger)
+            throw DebugSessionFailure.detach
         }
     }
 
-    func debugApp(withBundleID bundleID: String, logger: LogFunc?, jsCallback: DebugAppCallback?) -> Bool {
-        runDebugSession(logger: logger, callback: jsCallback) { remoteServer in
+    static func isConfirmedDebugAttach(_ response: String?) -> Bool {
+        guard let response else { return false }
+        if response == "OK" { return true }
+        guard let kind = response.first, kind == "S" || kind == "T" else { return false }
+        let signal = response.dropFirst().prefix(2)
+        return signal.count == 2 && UInt8(signal, radix: 16) != nil
+    }
+
+    func debugApp(withBundleID bundleID: String, logger: LogFunc?, jsCallback: DebugAppCallback?) throws {
+        try runDebugSession(logger: logger, callback: jsCallback) { remoteServer in
             try withProcessControl(remoteServer: remoteServer) { processControl in
                 var pid: UInt64 = 0
                 let ffiError = bundleID.withCString { bundleID in
@@ -884,13 +906,16 @@ final class JITEnableContext {
                     throw error(from: ffiError, fallback: "Failed to launch app")
                 }
 
-                return Int32(pid)
+                guard let targetPID = Int32(exactly: pid), targetPID > 0 else {
+                    throw makeError("The device did not return a valid process ID.")
+                }
+                return targetPID
             }
         }
     }
 
-    func debugApp(withPID pid: Int32, logger: LogFunc?, jsCallback: DebugAppCallback?) -> Bool {
-        runDebugSession(logger: logger, callback: jsCallback) { _ in pid }
+    func debugApp(withPID pid: Int32, logger: LogFunc?, jsCallback: DebugAppCallback?) throws {
+        try runDebugSession(logger: logger, callback: jsCallback) { _ in pid }
     }
 
     func launchAppWithoutDebug(_ bundleID: String, logger: LogFunc?) -> Bool {
@@ -1046,25 +1071,18 @@ final class JITEnableContext {
         logger: LogFunc?,
         callback: DebugAppCallback?,
         pidProvider: (OpaquePointer) throws -> Int32
-    ) -> Bool {
-        do {
-            try withConnectedDebugSession { remoteServer, debugProxy in
-                let pid = try pidProvider(remoteServer)
-                runDebugServerCommand(
-                    pid: pid,
-                    debugProxy: debugProxy,
-                    remoteServer: remoteServer,
-                    logger: logger,
-                    callback: callback
-                )
-            }
-
-            emitLog("Debug session completed", logger: logger)
-            return true
-        } catch {
-            emitLog(error.localizedDescription, logger: logger)
-            return false
+    ) throws {
+        try withConnectedDebugSession { remoteServer, debugProxy in
+            let pid = try pidProvider(remoteServer)
+            try runDebugServerCommand(
+                pid: pid,
+                debugProxy: debugProxy,
+                remoteServer: remoteServer,
+                logger: logger,
+                callback: callback
+            )
         }
+        emitLog("Debugger detach confirmed", logger: logger)
     }
 
     private func handleSyslogFailure(_ error: NSError) {

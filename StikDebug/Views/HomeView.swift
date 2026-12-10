@@ -363,8 +363,11 @@ struct HomeView: View {
                                        remoteServer: remoteServerHandle,
                                        semaphore: semaphore,
                                        resumeBundleID: resumeBundleID)
-            keepAliveLease.scriptDidStart(model)
-            defer { keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput) }
+            keepAliveLease.scriptDidStart(model, name: name ?? "Script")
+            defer {
+                keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput,
+                                              attachUnconfirmed: model.attachUnconfirmed)
+            }
 
             DispatchQueue.main.async {
                 scriptRunModel = model
@@ -378,10 +381,9 @@ struct HomeView: View {
                 )
             } catch {
                 semaphore.signal()
-                DispatchQueue.main.async {
-                    showAlert(title: "Error Occurred While Executing Script.".localized, message: error.localizedDescription, showOk: true)
-                }
+                LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
             }
+            return model.didConfirmDetach
         }
     }
 
@@ -404,6 +406,7 @@ struct HomeView: View {
             defer { keepAliveLease.invalidate() }
 
             if triggeredByURLScheme, !waitForJITPrerequisites() {
+                keepAliveLease.invalidate(completion: .jitFailed)
                 DispatchQueue.main.async {
                     withAnimation {
                         debugFeedback = nil
@@ -417,12 +420,10 @@ struct HomeView: View {
                 return
             }
 
-            let finishProcessing: (Bool, String?) -> Void = { success, detail in
+            let finishProcessing: (KeepAliveLiveActivity.Work, String?) -> Void = { outcome, detail in
                 DispatchQueue.main.async {
-                    let message = success
-                        ? String(format: "JIT request completed for %@".localized, targetName)
-                        : String(format: "JIT failed for %@".localized, targetName)
-                    let feedback = DebugFeedback(message: message, isError: !success, isWorking: false)
+                    let message = "\(outcome.title) · \(targetName)"
+                    let feedback = DebugFeedback(message: message, isError: outcome.hasFailed, isWorking: false)
                     withAnimation {
                         debugFeedback = feedback
                     }
@@ -436,9 +437,9 @@ struct HomeView: View {
                         }
                     }
 
-                    if !success {
-                        let failureMessage = detail ?? "StikDebug could not launch or attach to the selected app. Check that the VPN is enabled, the pairing file is current, and the app is still installed.".localized
-                        showAlert(title: "Failed to Enable JIT".localized, message: failureMessage, showOk: true)
+                    if outcome.hasFailed {
+                        let failureMessage = detail ?? String(localized: "Open the script log for details.")
+                        showAlert(title: outcome.title, message: failureMessage, showOk: true)
                     }
                 }
             }
@@ -464,35 +465,41 @@ struct HomeView: View {
                 )
             }
 
-            var lastDebugMessage: String?
             let logger: LogFunc = { message in
                 if let message {
-                    lastDebugMessage = message
                     LogManager.shared.addInfoLog(message)
                 }
             }
-            var success: Bool
-            if let pid {
-                success = JITEnableContext.shared.debugApp(withPID: Int32(pid), logger: logger, jsCallback: callback)
-            } else if let bundleID {
-                success = JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
-            } else {
-                lastDebugMessage = "Either bundle ID or PID should be specified.".localized
-                success = false
-            }
-
-            if success {
-                let activityEnd = keepAliveLease.invalidate(jitCompleted: true)
-                Task { @MainActor in
-                    LogManager.shared.addInfoLog("Debug process completed for \(bundleID ?? String(pid ?? 0))")
-
-                    if doAutoQuitAfterEnablingJIT {
-                        await activityEnd?.value
-                        exit(0)
+            do {
+                if let pid {
+                    guard let targetPID = Int32(exactly: pid), targetPID > 0 else {
+                        throw NSError(domain: "StikDebug", code: -1, userInfo: [
+                            NSLocalizedDescriptionKey: String(localized: "Enter a valid process ID.")
+                        ])
+                    }
+                    try JITEnableContext.shared.debugApp(withPID: targetPID, logger: logger, jsCallback: callback)
+                } else if let bundleID {
+                    try JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
+                } else {
+                    throw NSError(domain: "StikDebug", code: -1, userInfo: [
+                        NSLocalizedDescriptionKey: String(localized: "Select an app or enter a valid PID.")
+                    ])
+                }
+                let (outcome, activityEnd) = keepAliveLease.complete()
+                finishProcessing(outcome, nil)
+                if outcome == .jitComplete || outcome == .scriptFinished {
+                    Task { @MainActor in
+                        if doAutoQuitAfterEnablingJIT {
+                            await activityEnd?.value
+                            exit(0)
+                        }
                     }
                 }
+            } catch {
+                LogManager.shared.addErrorLog(error.localizedDescription)
+                let (outcome, _) = keepAliveLease.complete(error: error)
+                finishProcessing(outcome, error.localizedDescription)
             }
-            finishProcessing(success, success ? nil : lastDebugMessage)
         }
     }
 

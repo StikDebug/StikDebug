@@ -89,8 +89,14 @@ struct KeepAliveWidget: Widget {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+        } else if let detail = context.state.detail {
+            Text(detail)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(context.state.work == .pairingSetup ? 3 : 1)
+                .privacySensitive(context.state.work.isDebugging)
         } else if let detail = context.state.work.detail,
-                  context.state.work != .scriptFailed, context.state.work != .scriptStopped {
+                  !context.state.work.hasFailed, context.state.work != .scriptStopped {
             Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -98,12 +104,6 @@ struct KeepAliveWidget: Widget {
             Text("Waiting for pairing code…")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-        }
-        if !context.isStale, let detail = context.state.detail {
-            Text(detail)
-                .font(context.state.work.isDebugging ? .caption.monospaced() : .subheadline.monospacedDigit())
-                .lineLimit(2)
-                .privacySensitive()
         }
         if !context.isStale, let destination = context.state.destination {
             Text("Heading to \(destination)")

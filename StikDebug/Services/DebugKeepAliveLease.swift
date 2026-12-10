@@ -16,20 +16,37 @@ final class DebugKeepAliveLease {
     private var activityEnd: Task<Void, Never>?
     private var scriptCompletion: KeepAliveLiveActivity.Work?
     private var scriptOutput: String?
+    private var scriptName: String?
     private weak var scriptModel: RunJSViewModel?
     private var stopRequested = false
 
-    init() {
-        activate()
+    init(usesBackgroundRuntime: Bool = true) {
+        if usesBackgroundRuntime { activate() }
+    }
+
+    func complete(error: Error? = nil) -> (KeepAliveLiveActivity.Work, Task<Void, Never>?) {
+        runOnMain {
+            let outcome: KeepAliveLiveActivity.Work
+            if self.scriptCompletion == .attachFailed || (error as? DebugSessionFailure) == .attach {
+                outcome = .attachFailed
+            } else if (error as? DebugSessionFailure) == .detach {
+                outcome = .detachFailed
+            } else if error != nil {
+                outcome = .jitFailed
+            } else {
+                outcome = self.scriptCompletion ?? .jitComplete
+            }
+            return (outcome, self.invalidate(completion: outcome))
+        }
     }
 
     @discardableResult
-    func invalidate(jitCompleted: Bool = false) -> Task<Void, Never>? {
+    func invalidate(completion: KeepAliveLiveActivity.Work? = nil) -> Task<Void, Never>? {
         runOnMain {
             self.stopKeepAliveWorkers()
             self.unregisterScript()
-            let completion = jitCompleted ? self.scriptCompletion ?? .jitComplete : nil
-            if let end = KeepAliveLiveActivity.end(self.activity, completion: completion, detail: self.scriptOutput) {
+            let detail = self.scriptOutput ?? self.scriptName
+            if let end = KeepAliveLiveActivity.end(self.activity, completion: completion, detail: detail) {
                 self.activity = nil
                 self.activityEnd = end
                 Task { @MainActor in
@@ -45,13 +62,14 @@ final class DebugKeepAliveLease {
         }
     }
 
-    func scriptDidStart(_ model: RunJSViewModel) {
+    func scriptDidStart(_ model: RunJSViewModel, name: String) {
         runOnMain {
             self.scriptModel = model
+            self.scriptName = String(name.unicodeScalars.prefix(160))
             if self.activity == nil, UIApplication.shared.applicationState == .active {
-                self.activity = KeepAliveLiveActivity.start(.script)
+                self.activity = KeepAliveLiveActivity.start(.script, detail: self.scriptName)
             } else {
-                KeepAliveLiveActivity.update(self.activity, work: .script)
+                KeepAliveLiveActivity.update(self.activity, work: .script, detail: self.scriptName)
             }
             if self.activity != nil {
                 Self.activeScripts[ObjectIdentifier(self)] = self
@@ -66,7 +84,7 @@ final class DebugKeepAliveLease {
               !lease.stopRequested else { return }
         lease.stopRequested = true
         model.requestStop()
-        KeepAliveLiveActivity.update(lease.activity, work: .stoppingScript)
+        KeepAliveLiveActivity.update(lease.activity, work: .stoppingScript, detail: lease.scriptName)
     }
 
     func scriptDidLog(_ detail: String) {
@@ -76,13 +94,19 @@ final class DebugKeepAliveLease {
         }
     }
 
-    func scriptDidFinish(succeeded: Bool, output: String?) {
+    func scriptDidFinish(succeeded: Bool, output: String?, attachUnconfirmed: Bool) {
         runOnMain {
             self.stopKeepAliveWorkers()
             self.unregisterScript()
-            self.scriptCompletion = self.stopRequested ? .scriptStopped : (succeeded ? .scriptFinished : .scriptFailed)
+            if self.stopRequested {
+                self.scriptCompletion = .scriptStopped
+            } else if attachUnconfirmed {
+                self.scriptCompletion = .attachFailed
+            } else {
+                self.scriptCompletion = succeeded ? .scriptFinished : .scriptFailed
+            }
             self.scriptOutput = output
-            KeepAliveLiveActivity.update(self.activity, work: .finishingJIT, detail: output)
+            KeepAliveLiveActivity.update(self.activity, work: .finishingJIT, detail: output ?? self.scriptName)
         }
     }
 
