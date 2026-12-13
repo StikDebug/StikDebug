@@ -889,6 +889,8 @@ struct LocationSimulationView: View {
     @State private var savedDrivingRoute: LocationBookmark.DrivingRoute?
     @State private var routePlaybackCoordinate: CLLocationCoordinate2D?
     @State private var simulatedCoordinate: CLLocationCoordinate2D?
+    @State private var isShowingCompletedRoute = false
+    @State private var hasRestoredSimulation = false
     @State private var routeRequestID = UUID()
 
     private static let routeDurationFormatter: DateComponentsFormatter = {
@@ -930,7 +932,7 @@ struct LocationSimulationView: View {
     }
 
     private var isRouteRunning: Bool {
-        routePlaybackTask != nil || simulationSession.routeCoordinates != nil
+        routePlaybackTask != nil || (simulationSession.routeCoordinates != nil && !simulationSession.hasReachedRouteDestination)
     }
 
     private var displayedRouteCoordinate: CLLocationCoordinate2D? {
@@ -951,10 +953,10 @@ struct LocationSimulationView: View {
     }
 
     private var routeStatusText: String {
-        if simulationSession.hasReachedRouteDestination {
+        if isShowingCompletedRoute, simulationSession.hasReachedRouteDestination {
             return "Destination reached. Holding location."
         }
-        if simulationSession.routeCoordinates != nil {
+        if isRouteRunning {
             return "Route simulation active."
         }
         if isLoadingRoute {
@@ -1181,6 +1183,7 @@ struct LocationSimulationView: View {
         .onChange(of: simulationSession.isActive) { _, isActive in
             guard !isActive else { return }
             simulatedCoordinate = nil
+            isShowingCompletedRoute = false
             cancelRoutePlayback(resetMarker: true)
             endBackgroundTask()
             locationConnectionNotice = nil
@@ -1256,8 +1259,9 @@ struct LocationSimulationView: View {
         }
         .onAppear {
             loadBookmarks()
-            if let routeCoordinates = simulationSession.routeCoordinates {
+            if let routeCoordinates = simulationSession.routeCoordinates, isRouteRunning || !hasRestoredSimulation {
                 isRouteMode = true
+                isShowingCompletedRoute = simulationSession.hasReachedRouteDestination
                 travelMode = simulationSession.routeTravelMode
                 routePolyline = makeRoutePolyline(for: routeCoordinates)
                 if routeStartSelection == nil, let first = routeCoordinates.first {
@@ -1272,14 +1276,17 @@ struct LocationSimulationView: View {
                     position = .rect(routePolyline.boundingMapRect)
                 }
             } else {
-                if let activeCoordinate = simulationSession.coordinate {
+                if let activeCoordinate = simulationSession.coordinate,
+                   !hasRestoredSimulation || simulationSession.routeCoordinates == nil {
                     simulatedCoordinate = activeCoordinate
                     if !isRouteMode { selectPin(activeCoordinate) }
                 }
-                if isRouteMode, routePlaybackSamples.isEmpty, routeStartSelection != nil, routeEndSelection != nil {
+                if isRouteMode, !isShowingCompletedRoute, routePlaybackSamples.isEmpty,
+                   routeStartSelection != nil, routeEndSelection != nil {
                     refreshRoute(savedDrivingRoute: savedDrivingRoute)
                 }
             }
+            hasRestoredSimulation = true
         }
         .onDisappear {
             showConnectedStatus = false
@@ -1310,11 +1317,14 @@ struct LocationSimulationView: View {
     private func addBookmark() {
         let name = newBookmarkName.trimmingCharacters(in: .whitespacesAndNewlines)
         if isRouteMode, let start = routeStartSelection, let end = routeEndSelection {
-            let track = importedTrack ?? (routePlan == nil ? simulationSession.routeCoordinates : nil)
+            let usesSessionRoute = isRouteRunning || isShowingCompletedRoute
+            let sessionTrack = usesSessionRoute ? simulationSession.routeCoordinates : nil
+            let sessionSpeeds = usesSessionRoute ? simulationSession.routeSegmentSpeeds : nil
+            let track = importedTrack ?? (routePlan == nil ? sessionTrack : nil)
             let drivingRoute: LocationBookmark.DrivingRoute?
             if travelMode == .driving,
-               let path = routePlan?.displayCoordinates ?? simulationSession.routeCoordinates,
-               let speeds = routeSegmentSpeeds ?? simulationSession.routeSegmentSpeeds {
+               let path = routePlan?.displayCoordinates ?? sessionTrack,
+               let speeds = routeSegmentSpeeds ?? sessionSpeeds {
                 drivingRoute = .init(track: path.map(LocationBookmark.Point.init), segmentSpeeds: speeds)
             } else {
                 drivingRoute = nil
@@ -1807,12 +1817,11 @@ struct LocationSimulationView: View {
 
     private func simulate() {
         guard pairingExists, let coord = coordinate, !isBusy else { return }
-        runLocationCommand(
+        replaceSimulation(at: coord,
             errorTitle: "Simulation Failed",
             errorMessage: { code in
                 "Could not simulate location (error \(code)). Make sure the device is connected and the DDI is mounted."
-            },
-            operation: { locationUpdateCode(for: coord) }
+            }
         ) {
             routePlaybackCoordinate = nil
             beginBackgroundTask()
@@ -1828,16 +1837,14 @@ struct LocationSimulationView: View {
               !isBusy, !isRouteRunning else {
             return
         }
-        stopResendLoop()
-        cancelRoutePlayback(resetMarker: false)
-        runLocationCommand(
+        replaceSimulation(at: firstCoordinate,
             errorTitle: "Route Simulation Failed",
             errorMessage: { code in
                 "Could not start route simulation (error \(code)). Make sure the device is connected and the DDI is mounted."
-            },
-            operation: { locationUpdateCode(for: firstCoordinate) }
+            }
         ) {
             beginBackgroundTask()
+            isShowingCompletedRoute = false
             let routeID = LocationSimulationSession.shared.startRoute(
                 at: firstCoordinate,
                 coordinates: routePlan.displayCoordinates,
@@ -1852,10 +1859,28 @@ struct LocationSimulationView: View {
         }
     }
 
+    private func replaceSimulation(
+        at coordinate: CLLocationCoordinate2D,
+        errorTitle: String,
+        errorMessage: @escaping (Int32) -> String,
+        onSuccess: @escaping () -> Void
+    ) {
+        // Keep a resend of the old position from landing after the replacement.
+        simulationSession.pauseResending()
+        runLocationCommand(
+            errorTitle: errorTitle,
+            errorMessage: errorMessage,
+            operation: { locationUpdateCode(for: coordinate) },
+            onFailure: { simulationSession.resumeResending() },
+            onSuccess: onSuccess
+        )
+    }
+
     private func runLocationCommand(
         errorTitle: String,
         errorMessage: @escaping (Int32) -> String,
         operation: @escaping () -> Int32,
+        onFailure: @escaping () -> Void = {},
         onSuccess: @escaping () -> Void
     ) {
         isBusy = true
@@ -1867,6 +1892,7 @@ struct LocationSimulationView: View {
                     connectionErrorMessage = nil
                     onSuccess()
                 } else {
+                    onFailure()
                     alertTitle = errorTitle
                     alertMessage = errorMessage(code)
                     connectionErrorMessage = "Code \(code): \(alertMessage)"
@@ -1879,10 +1905,6 @@ struct LocationSimulationView: View {
 
     private func clear() {
         guard pairingExists, !isBusy else { return }
-        routeLoadTask?.cancel()
-        routeLoadTask = nil
-        routeSpeedPrefetchTask?.cancel()
-        routeSpeedPrefetchTask = nil
         cancelRoutePlayback(resetMarker: true)
         stopResendLoop()
         LocationSimulationSession.shared.clearRoute()
@@ -1961,7 +1983,10 @@ struct LocationSimulationView: View {
             refreshRoute()
         } else {
             resetRoutePlan()
-            if coordinate == nil, let start = routeStartSelection {
+            if simulationSession.hasReachedRouteDestination, let destination = simulationSession.coordinate {
+                searchText = coordinateName(destination)
+                selectPin(destination)
+            } else if coordinate == nil, let start = routeStartSelection {
                 searchText = start.title
                 selectPin(start.coordinate)
             } else if let coordinate {
@@ -1997,6 +2022,7 @@ struct LocationSimulationView: View {
     }
 
     private func resetRoutePlan() {
+        isShowingCompletedRoute = false
         routeLoadTask?.cancel()
         routeLoadTask = nil
         routeSpeedPrefetchTask?.cancel()
@@ -2154,6 +2180,7 @@ struct LocationSimulationView: View {
                 guard LocationSimulationSession.shared.isCurrentRoute(routeID) else { return }
                 routePlaybackTask = nil
                 if let lastSuccessfulCoordinate {
+                    isShowingCompletedRoute = true
                     routePlaybackCoordinate = lastSuccessfulCoordinate
                     LocationSimulationSession.shared.holdRouteDestination(at: lastSuccessfulCoordinate) {
                         LocationSimulationCommandQueue.shared.async {

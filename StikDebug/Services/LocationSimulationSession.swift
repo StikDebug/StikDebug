@@ -12,6 +12,7 @@ final class LocationSimulationSession: ObservableObject {
     private(set) var routeTravelMode: RouteTravelMode = .driving
     private(set) var routeSegmentSpeeds: [CLLocationSpeed]?
     private var resendTimer: Timer?
+    private var resendOperation: (() -> Void)?
     private var routeID: UUID?
     private var resumeRoute: CheckedContinuation<Bool, Never>?
     private var isPaused = false
@@ -54,7 +55,8 @@ final class LocationSimulationSession: ObservableObject {
     }
 
     private func repeatLocationUpdate(_ operation: @escaping () -> Void) {
-        resendTimer?.invalidate()
+        pauseResending()
+        resendOperation = operation
         let timer = Timer(timeInterval: 4, repeats: true) { _ in operation() }
         RunLoop.main.add(timer, forMode: .common)
         resendTimer = timer
@@ -63,6 +65,9 @@ final class LocationSimulationSession: ObservableObject {
     func startRoute(at coordinate: CLLocationCoordinate2D, coordinates: [CLLocationCoordinate2D],
                     travelMode: RouteTravelMode, segmentSpeeds: [CLLocationSpeed]?,
                     distance: CLLocationDistance, duration: TimeInterval) -> UUID {
+        pauseResending()
+        resendOperation = nil
+        hasReachedRouteDestination = false
         let routeID = UUID()
         self.routeID = routeID
         routeTravelMode = travelMode
@@ -94,6 +99,12 @@ final class LocationSimulationSession: ObservableObject {
     func pauseResending() {
         resendTimer?.invalidate()
         resendTimer = nil
+    }
+
+    func resumeResending() {
+        guard isActive, let resendOperation else { return }
+        resendOperation()
+        repeatLocationUpdate(resendOperation)
     }
 
     @MainActor
@@ -147,6 +158,7 @@ final class LocationSimulationSession: ObservableObject {
 
     func stop() {
         pauseResending()
+        resendOperation = nil
         clearRoute()
         guard isActive else { return }
         isActive = false
