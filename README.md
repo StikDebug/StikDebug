@@ -53,7 +53,7 @@ StikDebug enables **JIT** for sideloaded apps on iOS 17.4+ without needing a com
 ### Requirements
 - StikDebug installed (via AltSource, direct .ipa, or self-built)
 - A valid **pairing file** (.plist / .mobiledevicepairing) for your device
-- SideStore / AltStore / similar sideload tool (for app refreshing)
+- SideStore / AltStore / [BeamIPA](https://beamipa.app/install?repo=StikDebug/StikDebug) (macOS & Windows) / similar sideload tool (for installing & refreshing)
 - [sing-box MT](https://apps.apple.com/app/sing-box-mt/id6785326793) with the [Loopback profile](https://github.com/CelloSerenity/sing-box-MT-loopback/tree/main)
 
 ### Steps
