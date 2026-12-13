@@ -3,9 +3,13 @@ import Foundation
 enum KeepAliveMethod: String {
     case silentAudio, backgroundLocation, liveActivities
 
+    static var defaultMethod: Self {
+        KeepAliveLiveActivity.isAvailable ? .liveActivities : .silentAudio
+    }
+
     static var current: Self {
         UserDefaults.standard.string(forKey: UserDefaults.Keys.keepAliveMethod)
-            .flatMap(Self.init(rawValue:)) ?? .silentAudio
+            .flatMap(Self.init(rawValue:)) ?? defaultMethod
     }
 
     static func migrateSelection() {
@@ -15,6 +19,13 @@ enum KeepAliveMethod: String {
             if method == .liveActivities, !KeepAliveLiveActivity.isAvailable {
                 defaults.set(Self.silentAudio.rawValue, forKey: UserDefaults.Keys.keepAliveMethod)
             }
+            return
+        }
+
+        if defaults.object(forKey: "keepAliveAudio") == nil,
+           defaults.object(forKey: "keepAliveLocation") == nil,
+           defaults.object(forKey: "keepAliveLiveActivities") == nil {
+            defaults.set(defaultMethod.rawValue, forKey: UserDefaults.Keys.keepAliveMethod)
             return
         }
 

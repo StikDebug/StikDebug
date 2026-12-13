@@ -16,7 +16,7 @@ struct SettingsView: View {
     @StateObject private var onDevicePairing = OnDevicePairingService.shared
     @AppStorage(UserDefaults.Keys.txmOverride) private var overrideTXMDetection = false
     @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
-    @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.silentAudio
+    @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.defaultMethod
     @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
     @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
     @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
@@ -424,25 +424,25 @@ struct LoopbackVPNSetupView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
-    private let appStoreURL = URL(string: "https://apps.apple.com/app/sing-box-mt/id6785326793")!
-    private let profileURL = URL(string: "sing-box://import-remote-profile?url=https://raw.githubusercontent.com/CelloSerenity/sing-box-MT-loopback/refs/heads/main/local.json#Loopback")!
+    private let appStoreURL = URL(string: "https://apps.apple.com/app/clash-mi/id6744321968")!
+    private let profileURL = URL(string: "clashmi://install-config?url=https%3A%2F%2Fraw.githubusercontent.com%2FStikDebug%2FStikDebug%2Frefs%2Fheads%2Fmain%2Floopback.yaml&name=loopback.yaml")!
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Link(destination: appStoreURL) {
-                        Label("Download sing-box MT", systemImage: "arrow.down.app")
+                        Label("Download Clash Mi", systemImage: "arrow.down.app")
                     }
                     Button {
-                        openURL(profileURL) { accepted in
-                            if !accepted { openURL(appStoreURL) }
+                        KeepAliveLiveActivity.openVPN(profileURL, work: .vpnSetup) {
+                            openURL(appStoreURL)
                         }
                     } label: {
                         Label("Import Loopback Profile", systemImage: "square.and.arrow.down")
                     }
                 } footer: {
-                    Text("Import the profile once. In sing-box MT, select Loopback and tap Play, then return to StikDebug.")
+                    Text("Import the profile once. In Clash Mi, select loopback.yaml and turn on the VPN, then return to StikDebug.")
                 }
             }
             .navigationTitle("Loopback VPN Setup")

@@ -34,6 +34,7 @@ struct StikDebugApp: App {
         case .background:
             shouldAttemptTunnelReconnect = true
         case .active:
+            KeepAliveLiveActivity.endVPNHandoff()
             if KeepAliveMethod.current == .liveActivities, !KeepAliveLiveActivity.isAvailable {
                 KeepAliveMethod.select(.silentAudio)
             }

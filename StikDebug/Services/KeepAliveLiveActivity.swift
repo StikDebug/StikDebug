@@ -6,6 +6,8 @@ enum KeepAliveLiveActivity {
     typealias Work = KeepAliveActivityAttributes.Work
     fileprivate typealias SystemActivity = Activity<KeepAliveActivityAttributes>
 
+    @MainActor private static var vpnHandoff: Session?
+
     final class Session: NSObject {
         fileprivate var content: ActivityContent<KeepAliveActivityAttributes.ContentState>
         fileprivate var activity: SystemActivity?
@@ -59,6 +61,24 @@ enum KeepAliveLiveActivity {
 
     static var isEnabled: Bool {
         KeepAliveMethod.current == .liveActivities && isAvailable
+    }
+
+    @MainActor
+    static func openVPN(_ url: URL, work: Work, onFailure: @escaping () -> Void) {
+        endVPNHandoff()
+        let session = start(work)
+        vpnHandoff = session
+        UIApplication.shared.open(url) { accepted in
+            guard !accepted else { return }
+            if vpnHandoff === session { endVPNHandoff() }
+            onFailure()
+        }
+    }
+
+    @MainActor
+    static func endVPNHandoff() {
+        end(vpnHandoff)
+        vpnHandoff = nil
     }
 
     static func start(_ work: Work, detail: String? = nil, routeProgress: Double? = nil,

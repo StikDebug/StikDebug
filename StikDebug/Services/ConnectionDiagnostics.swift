@@ -77,12 +77,12 @@ struct ConnectionDiagnosis: Equatable {
         case .networkUnavailable:
             return String(localized: "Disable Airplane Mode by swiping down from the top-right corner of your screen and tapping the airplane icon, then return here.")
         case .noVPN:
-            return String(localized: "In sing-box MT, select Loopback and tap Play, then return here.")
+            return String(localized: "Turn on your loopback VPN, then return here.")
         case .vpnUnresponsive:
-            return String(localized: "Check that the Loopback profile is selected and running in sing-box MT, then return here.")
+            return String(localized: "Check that your loopback VPN is running, then return here.")
         case .serviceUnreachable:
             return isLocal
-                ? String(localized: "The device’s pairing service isn’t reachable. Check Remote Pairing Port in Settings. If it still fails, restart the device and start the Loopback profile in sing-box MT again.")
+                ? String(localized: "The device’s pairing service isn’t reachable. Check Remote Pairing Port in Settings. If it still fails, restart the device and start your loopback VPN again.")
                 : String(localized: "Check Target Device IP and Remote Pairing Port in Settings, and make sure the target device is reachable on your network.")
         case .connectionRefused:
             return String(localized: "Restart the target device, then try again.")
@@ -204,7 +204,7 @@ enum ConnectionDiagnostics {
     }
 
     private static func testLoopback(targetIP: String) -> Bool {
-        // The sing-box loopback route redirects TCP to the connection's source address.
+        // The VPN's loopback route should deliver this TCP connection back to the device.
         guard let listener = try? NWListener(using: .tcp) else { return false }
         let queue = DispatchQueue(label: "com.stik.connectionLoopbackCheck")
         let completion = DispatchSemaphore(value: 0)

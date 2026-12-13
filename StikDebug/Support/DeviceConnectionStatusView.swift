@@ -2,7 +2,6 @@ import SwiftUI
 import UIKit
 
 struct DeviceConnectionStatusView: View {
-    @Environment(\.openURL) private var openURL
     @ObservedObject private var tunnel = TunnelManager.shared
     @AppStorage(UserDefaults.Keys.hasConnectedThroughLoopbackVPN) private var hasConnectedThroughLoopbackVPN = false
     @State private var didCopy = false
@@ -56,7 +55,7 @@ struct DeviceConnectionStatusView: View {
                     Button {
                         openLoopbackVPN()
                     } label: {
-                        Text(hasConnectedThroughLoopbackVPN ? "Open sing-box MT" : "Loopback VPN Setup")
+                        Text(hasConnectedThroughLoopbackVPN ? "Connect Loopback VPN" : "Loopback VPN Setup")
                             .font(.subheadline)
                             .foregroundStyle(.tint)
                             .multilineTextAlignment(.leading)
@@ -110,8 +109,13 @@ struct DeviceConnectionStatusView: View {
             isShowingLoopbackVPNSetup = true
             return
         }
-        openURL(URL(string: "sing-box://")!) { accepted in
-            if !accepted { isShowingLoopbackVPNSetup = true }
+        let callbackScheme = KeepAliveLiveActivity.isStandalone ? "stikdebug" : "livecontainer"
+        KeepAliveLiveActivity.openVPN(URL(string: "clashmi://connect")!, work: .vpnConnect) {
+            KeepAliveLiveActivity.openVPN(URL(string: "localdevvpn://enable?scheme=\(callbackScheme)")!, work: .vpnConnect) {
+                KeepAliveLiveActivity.openVPN(URL(string: "sing-box://")!, work: .vpnConnect) {
+                    isShowingLoopbackVPNSetup = true
+                }
+            }
         }
     }
 }
