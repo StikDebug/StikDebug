@@ -37,6 +37,7 @@ final class LocationSimulationSession: ObservableObject {
             BackgroundAudioManager.shared.requestStart()
             BackgroundLocationManager.shared.requestStart()
         }
+        KeepAliveLiveActivity.requestFirstBackgroundAlert(activity)
     }
 
     func startResending(at coordinate: CLLocationCoordinate2D, _ operation: @escaping () -> Void) {

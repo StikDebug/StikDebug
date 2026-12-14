@@ -111,8 +111,16 @@ struct DeviceConnectionStatusView: View {
         }
         let callbackScheme = KeepAliveLiveActivity.isStandalone ? "stikdebug" : "livecontainer"
         KeepAliveLiveActivity.openVPN(URL(string: "clashmi://connect")!, work: .vpnConnect) {
-            KeepAliveLiveActivity.openVPN(URL(string: "localdevvpn://enable?scheme=\(callbackScheme)")!, work: .vpnConnect) {
-                KeepAliveLiveActivity.openVPN(URL(string: "sing-box://")!, work: .vpnConnect) {
+            KeepAliveLiveActivity.openVPN(
+                URL(string: "localdevvpn://enable?scheme=\(callbackScheme)")!,
+                work: .vpnConnect,
+                detail: String(localized: "Allow the VPN connection if prompted, then return to StikDebug.")
+            ) {
+                KeepAliveLiveActivity.openVPN(
+                    URL(string: "sing-box://")!,
+                    work: .vpnConnect,
+                    detail: String(localized: "Select Loopback and tap the play icon in sing-box MT, then return.")
+                ) {
                     isShowingLoopbackVPNSetup = true
                 }
             }

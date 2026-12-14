@@ -182,6 +182,7 @@ struct OnDevicePairingView: View {
             ]
             for destination in destinations {
                 if let url = URL(string: destination), await UIApplication.shared.open(url) {
+                    service.didOpenPairingSettings()
                     return
                 }
             }

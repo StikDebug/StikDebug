@@ -548,6 +548,10 @@ final class OnDevicePairingService: ObservableObject {
         BackgroundLocationManager.shared.requestStop()
     }
 
+    func didOpenPairingSettings() {
+        KeepAliveLiveActivity.requestHandoffAlert(pairingActivity)
+    }
+
     private func startPairingActivity() {
         endBackgroundTask()
         pairingActivity = KeepAliveLiveActivity.start(

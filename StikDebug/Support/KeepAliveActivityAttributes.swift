@@ -56,9 +56,11 @@ struct KeepAliveActivityAttributes: ActivityAttributes {
             case .appleTVCode:
                 return String(localized: "Enter the code shown on your Apple TV in StikDebug.")
             case .vpnSetup:
-                return String(localized: "Save and select loopback.yaml in Clash Mi. Turn on the VPN, then return to StikDebug.")
+                return String(localized: "Save and select loopback.yaml in Clash Mi. Enable the connection toggle, then return.")
             case .vpnConnect:
-                return String(localized: "If the VPN stays disconnected, turn it on, then return to StikDebug.")
+                return String(localized: "If needed, enable the connection toggle in Clash Mi, then return to StikDebug.")
+            case .route:
+                return String(localized: "View route progress and controls in the Live Activity.")
             case .paired, .jitFailed, .attachFailed, .detachFailed, .scriptFailed, .scriptStopped:
                 return String(localized: "Return to StikDebug.")
             case .jitComplete, .scriptFinished:

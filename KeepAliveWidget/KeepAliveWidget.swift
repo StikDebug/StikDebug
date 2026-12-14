@@ -121,7 +121,7 @@ struct KeepAliveWidget: Widget {
             Text(detail)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .lineLimit(context.state.work == .pairingSetup ? 3 : 1)
+                .lineLimit(context.state.work == .pairingSetup || context.state.work == .vpnConnect ? 3 : 1)
                 .privacySensitive(context.state.work.isDebugging)
         } else if let detail = context.state.work.detail,
                   !context.state.work.hasFailed, context.state.work != .scriptStopped {

@@ -11,6 +11,9 @@ enum KeepAliveLiveActivity {
     final class Session: NSObject {
         fileprivate var content: ActivityContent<KeepAliveActivityAttributes.ContentState>
         fileprivate var activity: SystemActivity?
+        private var handoffAlertPending = false
+        fileprivate var firstBackgroundAlertPending = false
+        private var isInBackground = false
         var id: String? { activity?.id }
 
         fileprivate init(content: ActivityContent<KeepAliveActivityAttributes.ContentState>) {
@@ -19,6 +22,8 @@ enum KeepAliveLiveActivity {
             let notifications = NotificationCenter.default
             notifications.addObserver(self, selector: #selector(present(_:)),
                                       name: UIApplication.willResignActiveNotification, object: nil)
+            notifications.addObserver(self, selector: #selector(didEnterBackground(_:)),
+                                      name: UIApplication.didEnterBackgroundNotification, object: nil)
             notifications.addObserver(self, selector: #selector(dismiss(_:)),
                                       name: UIApplication.willEnterForegroundNotification, object: nil)
             notifications.addObserver(self, selector: #selector(dismiss(_:)),
@@ -36,9 +41,33 @@ enum KeepAliveLiveActivity {
         }
 
         @objc private func dismiss(_ notification: Notification) {
+            isInBackground = false
+            handoffAlertPending = false
             guard let activity else { return }
             self.activity = nil
             Task { await activity.end(nil, dismissalPolicy: .immediate) }
+        }
+
+        @objc private func didEnterBackground(_ notification: Notification) {
+            isInBackground = true
+            presentHandoffAlertIfReady()
+        }
+
+        fileprivate func requestHandoffAlert() {
+            handoffAlertPending = true
+            presentHandoffAlertIfReady()
+        }
+
+        private func presentHandoffAlertIfReady() {
+            guard handoffAlertPending || firstBackgroundAlertPending, isInBackground, let activity else { return }
+            handoffAlertPending = false
+            firstBackgroundAlertPending = false
+            let content = self.content
+            let work = content.state.work
+            guard let detail = content.state.detail ?? work.detail else { return }
+            let alert = AlertConfiguration(title: "\(work.title)", body: "\(detail)", sound: .default)
+            let timestamp = Date.now
+            Task { await activity.update(content, alertConfiguration: alert, timestamp: timestamp) }
         }
 
         fileprivate func finish() -> SystemActivity? {
@@ -64,12 +93,15 @@ enum KeepAliveLiveActivity {
     }
 
     @MainActor
-    static func openVPN(_ url: URL, work: Work, onFailure: @escaping () -> Void) {
+    static func openVPN(_ url: URL, work: Work, detail: String? = nil, onFailure: @escaping () -> Void) {
         endVPNHandoff()
-        let session = start(work)
+        let session = start(work, detail: detail)
         vpnHandoff = session
         UIApplication.shared.open(url) { accepted in
-            guard !accepted else { return }
+            if accepted {
+                requestHandoffAlert(session)
+                return
+            }
             if vpnHandoff === session { endVPNHandoff() }
             onFailure()
         }
@@ -79,6 +111,14 @@ enum KeepAliveLiveActivity {
     static func endVPNHandoff() {
         end(vpnHandoff)
         vpnHandoff = nil
+    }
+
+    static func requestHandoffAlert(_ session: Session?) {
+        session?.requestHandoffAlert()
+    }
+
+    static func requestFirstBackgroundAlert(_ session: Session?) {
+        session?.firstBackgroundAlertPending = true
     }
 
     static func start(_ work: Work, detail: String? = nil, routeProgress: Double? = nil,
