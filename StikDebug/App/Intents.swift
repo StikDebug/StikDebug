@@ -152,68 +152,14 @@ struct EnableJITIntent: AppIntent, ForegroundContinuableIntent {
             return .result(value: "Select an app to enable JIT for.")
         }
 
-        let keepAliveLease = DebugKeepAliveLease(usesBackgroundRuntime: KeepAliveLiveActivity.isStandalone)
-        defer { keepAliveLease.invalidate() }
-        await ensureTunnel()
-
-        var scriptData: Data? = nil
-        var scriptName: String? = nil
-        if let preferred = ScriptStore.preferredScript(for: bundleID) {
-            scriptData = preferred.data
-            scriptName = preferred.name
-        }
-
-        var callback: DebugAppCallback? = nil
-        if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
-            let name = scriptName ?? bundleID
-            callback = { pid, debugProxyHandle, remoteServerHandle, semaphore in
-                var scriptSucceeded = false
-                let model = RunJSViewModel(
-                    pid: Int(pid),
-                    debugProxy: debugProxyHandle,
-                    remoteServer: remoteServerHandle,
-                    semaphore: semaphore
-                )
-                keepAliveLease.scriptDidStart(model, name: name)
-                defer {
-                    keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput,
-                                                  attachUnconfirmed: model.attachUnconfirmed)
-                }
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: .intentJSScriptReady,
-                        object: nil,
-                        userInfo: ["model": model, "scriptData": sd, "scriptName": name]
-                    )
-                }
-                do {
-                    scriptSucceeded = try model.runScript(
-                        data: sd,
-                        name: name,
-                        onOutput: KeepAliveLiveActivity.isEnabled ? keepAliveLease.scriptDidLog : nil
-                    )
-                } catch {
-                    semaphore.signal()
-                    LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
-                }
-                return model.didConfirmDetach
-            }
-        }
-
-        let logger: LogFunc = { message in
-            if let message { LogManager.shared.addInfoLog(message) }
-        }
-
         let target = app?.displayName ?? bundleID
-        do {
-            try JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
-            let (outcome, _) = keepAliveLease.complete()
-            return .result(value: "\(outcome.title) · \(target)")
-        } catch {
-            LogManager.shared.addErrorLog(error.localizedDescription)
-            let (outcome, _) = keepAliveLease.complete(error: error)
-            return .result(value: "\(outcome.title) · \(target)\n\(error.localizedDescription)")
-        }
+        let result = await Task.detached(priority: .userInitiated) {
+            JITExecution.run(bundleID: bundleID, usesBackgroundRuntime: KeepAliveLiveActivity.isStandalone) { model in
+                NotificationCenter.default.post(name: .intentJSScriptReady, object: nil, userInfo: ["model": model])
+            }
+        }.value
+        let detail = result.error.map { "\n\($0.localizedDescription)" } ?? ""
+        return .result(value: "\(result.work.title) · \(target)\(detail)")
     }
 }
 

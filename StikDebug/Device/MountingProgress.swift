@@ -10,7 +10,12 @@ final class MountingProgress: ObservableObject {
     static let shared = MountingProgress()
 
     @Published private(set) var mountingThread: Thread?
-    @Published private(set) var coolisMounted: Bool = false
+    @Published private var mountedConnectionID: UUID?
+
+    var coolisMounted: Bool {
+        TunnelManager.shared.isConnected && mountedConnectionID != nil &&
+            mountedConnectionID == TunnelManager.shared.connectionID
+    }
 
     private let mountCheckLock = NSLock()
     private var mountCheckInProgress = false
@@ -20,7 +25,8 @@ final class MountingProgress: ObservableObject {
     private init() {}
 
     func checkforMounted() {
-        guard TunnelManager.shared.isConnected else { return }
+        guard TunnelManager.shared.isConnected,
+              let connectionID = TunnelManager.shared.connectionID else { return }
 
         mountCheckLock.lock()
         guard !mountCheckInProgress else {
@@ -38,15 +44,18 @@ final class MountingProgress: ObservableObject {
             self.mountCheckLock.unlock()
 
             DispatchQueue.main.async {
-                if status != .unreachable {
-                    self.coolisMounted = status == .mounted
+                if TunnelManager.shared.isConnected, TunnelManager.shared.connectionID == connectionID,
+                   status != .unreachable {
+                    self.mountedConnectionID = status == .mounted ? connectionID : nil
                 }
             }
         }
     }
 
     func pubMount() {
-        guard TunnelManager.shared.isConnected, DeveloperDiskImageService.filesAreReady else { return }
+        guard TunnelManager.shared.isConnected, DeveloperDiskImageService.filesAreReady,
+              let configuration = TunnelManager.shared.connectedConfiguration,
+              let connectionID = TunnelManager.shared.connectionID else { return }
 
         mountLock.lock()
         guard !mountInProgress else {
@@ -57,7 +66,7 @@ final class MountingProgress: ObservableObject {
         mountLock.unlock()
 
         let thread = Thread { [weak self] in
-            self?.mount()
+            self?.mount(configuration: configuration, connectionID: connectionID)
         }
         thread.qualityOfService = .background
         thread.name = "mounting"
@@ -67,30 +76,30 @@ final class MountingProgress: ObservableObject {
         thread.start()
     }
 
-    private func mount() {
+    private func mount(configuration: DeviceConnectionContext.Configuration, connectionID: UUID) {
         switch checkMountStatus() {
         case .mounted:
-            finishMount {
-                self.coolisMounted = true
+            finishMount(connectionID: connectionID) {
+                self.mountedConnectionID = connectionID
             }
             return
         case .unreachable:
-            finishMount()
+            finishMount(connectionID: connectionID)
             return
         case .notMounted:
             break
         }
 
-        guard isPairing() else {
-            finishMount()
+        guard configuration == .init(), isPairing() else {
+            finishMount(connectionID: connectionID)
             return
         }
 
         let mountError = mountDeveloperDiskImage(from: DeveloperDiskImageService.directoryURL.path)
         let mounted = mountError == nil || checkMountStatus() == .mounted
-        finishMount {
+        finishMount(connectionID: connectionID) {
             if mounted {
-                self.coolisMounted = true
+                self.mountedConnectionID = connectionID
                 self.checkforMounted()
             } else if let mountError {
                 LogManager.shared.addErrorLog("Failed to mount DDI: \(mountError)")
@@ -103,13 +112,17 @@ final class MountingProgress: ObservableObject {
         }
     }
 
-    private func finishMount(_ completion: @escaping () -> Void = {}) {
+    private func finishMount(connectionID: UUID, _ completion: @escaping () -> Void = {}) {
         DispatchQueue.main.async {
             self.mountingThread = nil
             self.mountLock.lock()
             self.mountInProgress = false
             self.mountLock.unlock()
-            completion()
+            if TunnelManager.shared.connectionID == connectionID, TunnelManager.shared.isConnected {
+                completion()
+            } else {
+                self.pubMount()
+            }
         }
     }
 }

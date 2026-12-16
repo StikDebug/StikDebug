@@ -20,6 +20,7 @@ struct InstalledAppsListView: View {
     private let sharedDefaults = UserDefaults(suiteName: ScriptStore.favoriteAppNamesSuiteName) ?? .standard
 
     @ObservedObject private var tunnel = TunnelManager.shared
+    @ObservedObject private var mounting = MountingProgress.shared
     @StateObject private var viewModel = InstalledAppsViewModel()
 
     @AppStorage("recentApps") private var recentApps: [String] = []
@@ -250,13 +251,16 @@ struct InstalledAppsListView: View {
 
     @ViewBuilder
     private var connectionStatusSection: some View {
-        if tunnel.connectionNotice != nil || (!viewModel.hasReadApps && (!viewModel.hasConfirmedAppList || tunnel.isStarting)) ||
+        if tunnel.isRetrying || tunnel.connectionNotice != nil ||
+            (mode == .debuggable && tunnel.isConnected && !mounting.coolisMounted) ||
+            (!viewModel.hasReadApps && (!viewModel.hasConfirmedAppList || tunnel.isStarting)) ||
             (!tunnel.isStarting && !viewModel.isLoading && (!tunnel.isConnected || tunnel.lastError != nil || viewModel.lastError != nil)) {
             Section {
                 DeviceConnectionStatusView(
                     isReadingApps: viewModel.isLoading && tunnel.isConnected,
                     hasConfirmedApps: viewModel.hasConfirmedAppList,
-                    errorMessage: viewModel.lastError
+                    errorMessage: viewModel.lastError,
+                    requiresJIT: mode == .debuggable
                 )
             }
         }

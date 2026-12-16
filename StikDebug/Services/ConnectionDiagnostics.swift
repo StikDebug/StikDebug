@@ -5,7 +5,7 @@ import Network
 struct ConnectionDiagnosis: Equatable {
     enum Problem {
         case pairingFile, invalidAddress, pairingRejected, deviceLocked, developerMode
-        case developerService, cellular, networkUnavailable, noVPN, vpnUnresponsive, serviceUnreachable, connectionRefused, unknown
+        case developerService, cellular, networkUnavailable, noVPN, vpnUnresponsive, loopbackInterrupted, serviceUnreachable, connectionRefused, unknown
     }
 
     let problem: Problem
@@ -23,6 +23,7 @@ struct ConnectionDiagnosis: Equatable {
         case .networkUnavailable: return String(localized: "Disable Airplane Mode")
         case .noVPN: return String(localized: "Start the Loopback VPN")
         case .vpnUnresponsive: return String(localized: "Loopback VPN is unavailable")
+        case .loopbackInterrupted: return String(localized: "Loopback connection interrupted")
         case .serviceUnreachable: return String(localized: "Device isn’t reachable")
         case .connectionRefused: return String(localized: "Connection refused")
         case .unknown: return String(localized: "Couldn’t connect to the device")
@@ -38,7 +39,7 @@ struct ConnectionDiagnosis: Equatable {
         case .developerService: return "externaldrive.badge.exclamationmark"
         case .cellular, .networkUnavailable: return "airplane"
         case .noVPN, .vpnUnresponsive: return "shield.slash"
-        case .serviceUnreachable, .connectionRefused: return "antenna.radiowaves.left.and.right.slash"
+        case .loopbackInterrupted, .serviceUnreachable, .connectionRefused: return "antenna.radiowaves.left.and.right.slash"
         case .unknown: return "exclamationmark.triangle"
         }
     }
@@ -80,6 +81,8 @@ struct ConnectionDiagnosis: Equatable {
             return String(localized: "Turn on your loopback VPN, then return here.")
         case .vpnUnresponsive:
             return String(localized: "Check that your loopback VPN is running, then return here.")
+        case .loopbackInterrupted:
+            return String(localized: "Check that your loopback VPN is still connected.")
         case .serviceUnreachable:
             return isLocal
                 ? String(localized: "The device’s pairing service isn’t reachable. Check Remote Pairing Port in Settings. If it still fails, restart the device and start your loopback VPN again.")
@@ -122,7 +125,11 @@ enum ConnectionDiagnostics {
         let reachable = port.map { testService(targetIP: target, port: $0) }
         let hasVPN = isLocal ? hasActiveTunnel() : nil
         let loopback = hasVPN == true && reachable != true ? testLoopback(targetIP: target) : nil
-        return assessment(isLocal: isLocal, cellular: usesCellular, hasVPN: hasVPN, loopback: loopback, reachable: reachable, networkUnavailable: conditions.map { !$0.wifi && !$0.cellular } ?? false)
+        let diagnosis = assessment(isLocal: isLocal, cellular: usesCellular, hasVPN: hasVPN, loopback: loopback, reachable: reachable, networkUnavailable: conditions.map { !$0.wifi && !$0.cellular } ?? false)
+        if isLocal, diagnosis.problem == .unknown, isDeviceSocketFailure(error) {
+            return ConnectionDiagnosis(problem: .loopbackInterrupted, isLocal: true)
+        }
+        return diagnosis
     }
 
     static func knownProblem(_ error: NSError) -> ConnectionDiagnosis.Problem? {
@@ -146,6 +153,25 @@ enum ConnectionDiagnostics {
             return .connectionRefused
         }
         return nil
+    }
+
+    static func loopbackRetryDelay(for error: NSError, targetIP: String, retries: Int) -> TimeInterval? {
+        guard targetIP == DeviceConnectionContext.defaultTargetIPAddress,
+              error.userInfo["ConnectionStage"] as? String == Stage.tunnel.rawValue else { return nil }
+        if retries == 1, isDeviceSocketFailure(error) { return 1.5 }
+        if retries == 2, isDeviceSocketFailure(error) { return 3 }
+        guard retries == 0 else { return nil }
+        let problem = knownProblem(error)
+        if problem == nil || problem == .connectionRefused ||
+            error.localizedDescription.localizedCaseInsensitiveContains("connection reset by peer") {
+            return 0.6
+        }
+        return nil
+    }
+
+    private static func isDeviceSocketFailure(_ error: NSError) -> Bool {
+        error.userInfo["ConnectionStage"] as? String == Stage.tunnel.rawValue &&
+            error.localizedDescription.localizedCaseInsensitiveContains("connect: device socket io failed")
     }
 
     static func assessment(isLocal: Bool, cellular: Bool, hasVPN: Bool?, loopback: Bool?, reachable: Bool?, networkUnavailable: Bool = false) -> ConnectionDiagnosis {

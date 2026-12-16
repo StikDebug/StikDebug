@@ -18,7 +18,7 @@ struct SettingsView: View {
     @AppStorage(UserDefaults.Keys.confirmExternalJITRequests) private var confirmExternalJITRequests = true
     @AppStorage(UserDefaults.Keys.keepAliveMethod) private var keepAliveMethod = KeepAliveMethod.defaultMethod
     @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
-    @AppStorage("TunnelRemotePairingPort") private var remotePairingPortOverride = ""
+    @AppStorage(UserDefaults.Keys.remotePairingPort) private var remotePairingPortOverride = ""
     @AppStorage(UserDefaults.Keys.mallocDebug) private var mallocDebug = false
 
     private enum ConnectionField: Hashable {

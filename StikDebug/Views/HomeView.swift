@@ -187,8 +187,7 @@ struct HomeView: View {
                 bundleID: config.bundleID,
                 pid: config.pid,
                 scriptData: config.scriptData,
-                scriptName: config.scriptName,
-                triggeredByURLScheme: true
+                scriptName: config.scriptName
             )
             pendingJITEnableConfiguration = nil
         }
@@ -298,8 +297,7 @@ struct HomeView: View {
                     bundleID: config.bundleID,
                     pid: config.pid,
                     scriptData: config.scriptData,
-                    scriptName: config.scriptName,
-                    triggeredByURLScheme: true
+                    scriptName: config.scriptName
                 )
             } else {
                 pendingJITEnableConfiguration = config
@@ -355,39 +353,7 @@ struct HomeView: View {
         .accessibilityLabel(feedback.message)
     }
 
-    private func getJsCallback(_ script: Data, name: String? = nil, resumeBundleID: String? = nil, keepAliveLease: DebugKeepAliveLease) -> DebugAppCallback {
-        return { pid, debugProxyHandle, remoteServerHandle, semaphore in
-            var scriptSucceeded = false
-            let model = RunJSViewModel(pid: Int(pid),
-                                       debugProxy: debugProxyHandle,
-                                       remoteServer: remoteServerHandle,
-                                       semaphore: semaphore,
-                                       resumeBundleID: resumeBundleID)
-            keepAliveLease.scriptDidStart(model, name: name ?? "Script")
-            defer {
-                keepAliveLease.scriptDidFinish(succeeded: scriptSucceeded, output: model.activityOutput,
-                                              attachUnconfirmed: model.attachUnconfirmed)
-            }
-
-            DispatchQueue.main.async {
-                scriptRunModel = model
-            }
-
-            do {
-                scriptSucceeded = try model.runScript(
-                    data: script,
-                    name: name,
-                    onOutput: KeepAliveLiveActivity.isEnabled ? keepAliveLease.scriptDidLog : nil
-                )
-            } catch {
-                semaphore.signal()
-                LogManager.shared.addErrorLog("Script error: \(error.localizedDescription)")
-            }
-            return model.didConfirmDetach
-        }
-    }
-
-    private func startJITInBackground(bundleID: String? = nil, pid: Int? = nil, scriptData: Data? = nil, scriptName: String? = nil, triggeredByURLScheme: Bool = false, displayName: String? = nil) {
+    private func startJITInBackground(bundleID: String? = nil, pid: Int? = nil, scriptData: Data? = nil, scriptName: String? = nil, displayName: String? = nil) {
         let targetName = displayName ?? bundleID ?? pid.map { String(format: "process %d".localized, $0) } ?? "app".localized
         let startingMessage = String(format: "Starting JIT for %@".localized, targetName)
         LogManager.shared.addInfoLog("Starting Debug for \(bundleID ?? String(pid ?? 0))")
@@ -396,121 +362,38 @@ struct HomeView: View {
         }
         AccessibilityAnnouncer.announce(startingMessage)
 
-        if triggeredByURLScheme {
-            startTunnelInBackground(showErrorUI: false)
-        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = JITExecution.run(bundleID: bundleID, pid: pid, scriptData: scriptData, scriptName: scriptName) {
+                scriptRunModel = $0
+            }
 
-        let keepAliveLease = DebugKeepAliveLease()
-        DispatchQueue.global(qos: .background).async {
-            defer { keepAliveLease.invalidate() }
-
-            if triggeredByURLScheme, !waitForJITPrerequisites() {
-                keepAliveLease.invalidate(completion: .jitFailed)
-                DispatchQueue.main.async {
-                    withAnimation {
-                        debugFeedback = nil
-                    }
-                    showAlert(
-                        title: "Failed to Enable JIT".localized,
-                        message: "The device connection or Developer Disk Image wasn't ready in time. Open StikDebug directly, wait for it to finish connecting, then try again.".localized,
-                        showOk: true
-                    )
+            Task { @MainActor in
+                let message = "\(result.work.title) · \(targetName)"
+                let feedback = DebugFeedback(message: message, isError: result.work.hasFailed, isWorking: false)
+                withAnimation {
+                    debugFeedback = feedback
                 }
-                return
-            }
+                AccessibilityAnnouncer.announce(message)
 
-            let finishProcessing: (KeepAliveLiveActivity.Work, String?) -> Void = { outcome, detail in
-                DispatchQueue.main.async {
-                    let message = "\(outcome.title) · \(targetName)"
-                    let feedback = DebugFeedback(message: message, isError: outcome.hasFailed, isWorking: false)
-                    withAnimation {
-                        debugFeedback = feedback
-                    }
-                    AccessibilityAnnouncer.announce(message)
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                        if debugFeedback?.id == feedback.id {
-                            withAnimation {
-                                debugFeedback = nil
-                            }
-                        }
-                    }
-
-                    if outcome.hasFailed {
-                        let failureMessage = detail ?? String(localized: "Open the script log for details.")
-                        showAlert(title: outcome.title, message: failureMessage, showOk: true)
-                    }
-                }
-            }
-
-            var scriptData = scriptData
-            var scriptName = scriptName
-            if scriptData == nil,
-               let bundleID,
-               let preferred = ScriptStore.preferredScript(for: bundleID) {
-                scriptName = preferred.name
-                scriptData = preferred.data
-            }
-
-            let resumeBundleID = pid == nil ? nil : bundleID
-
-            var callback: DebugAppCallback? = nil
-            if ProcessInfo.processInfo.hasTXM, let sd = scriptData {
-                callback = getJsCallback(
-                    sd,
-                    name: scriptName ?? bundleID ?? "Script",
-                    resumeBundleID: resumeBundleID,
-                    keepAliveLease: keepAliveLease
-                )
-            }
-
-            let logger: LogFunc = { message in
-                if let message {
-                    LogManager.shared.addInfoLog(message)
-                }
-            }
-            do {
-                if let pid {
-                    guard let targetPID = Int32(exactly: pid), targetPID > 0 else {
-                        throw NSError(domain: "StikDebug", code: -1, userInfo: [
-                            NSLocalizedDescriptionKey: String(localized: "Enter a valid process ID.")
-                        ])
-                    }
-                    try JITEnableContext.shared.debugApp(withPID: targetPID, logger: logger, jsCallback: callback)
-                } else if let bundleID {
-                    try JITEnableContext.shared.debugApp(withBundleID: bundleID, logger: logger, jsCallback: callback)
-                } else {
-                    throw NSError(domain: "StikDebug", code: -1, userInfo: [
-                        NSLocalizedDescriptionKey: String(localized: "Select an app or enter a valid PID.")
-                    ])
-                }
-                let (outcome, activityEnd) = keepAliveLease.complete()
-                finishProcessing(outcome, nil)
-                if outcome == .jitComplete || outcome == .scriptFinished {
-                    Task { @MainActor in
-                        if doAutoQuitAfterEnablingJIT {
-                            await activityEnd?.value
-                            exit(0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    if debugFeedback?.id == feedback.id {
+                        withAnimation {
+                            debugFeedback = nil
                         }
                     }
                 }
-            } catch {
-                LogManager.shared.addErrorLog(error.localizedDescription)
-                let (outcome, _) = keepAliveLease.complete(error: error)
-                finishProcessing(outcome, error.localizedDescription)
-            }
-        }
-    }
 
-    private func waitForJITPrerequisites(timeout: TimeInterval = 20) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if TunnelManager.shared.isConnected && MountingProgress.shared.coolisMounted {
-                return true
+                if result.work.hasFailed {
+                    let detail = result.error?.localizedDescription ?? String(localized: "Open the script log for details.")
+                    showAlert(title: result.work.title, message: detail, showOk: true)
+                }
+
+                if doAutoQuitAfterEnablingJIT, result.work == .jitComplete || result.work == .scriptFinished {
+                    await result.activityEnd?.value
+                    exit(0)
+                }
             }
-            usleep(250_000)
         }
-        return TunnelManager.shared.isConnected && MountingProgress.shared.coolisMounted
     }
 
     private func base64URLToBase64(_ base64url: String) -> String {

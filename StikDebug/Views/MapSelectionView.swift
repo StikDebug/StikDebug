@@ -1145,10 +1145,10 @@ struct LocationSimulationView: View {
         }
         .safeAreaInset(edge: .top) {
             VStack(spacing: 8) {
-                if locationConnectionNotice != nil || needsConnectionStatus ||
+                if tunnel.isRetrying || locationConnectionNotice != nil || needsConnectionStatus ||
                     (showConnectedStatus && isDeviceConnected) || tunnel.connectionNotice != nil {
                     Group {
-                        if let notice = locationConnectionNotice {
+                        if let notice = locationConnectionNotice, !tunnel.isRetrying {
                             Label(notice, systemImage: "airplane")
                                 .font(.subheadline)
                                 .foregroundStyle(.green)

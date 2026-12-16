@@ -13,12 +13,15 @@ final class TunnelManager: ObservableObject {
     @Published private(set) var hasConnectedThisSession = false
 
     @Published private(set) var isStarting = false
+    @Published private(set) var isRetrying = false
     @Published private(set) var lastError: NSError?
     @Published private(set) var lastDiagnosis: ConnectionDiagnosis?
     @Published private(set) var connectionNotice: String?
     private var noticeDismissal: DispatchWorkItem?
     private var restartPending = false
     private var isRefreshingDiagnosis = false
+    private(set) var connectedConfiguration: DeviceConnectionContext.Configuration?
+    private(set) var connectionID: UUID?
 
     private init() {}
 
@@ -42,21 +45,26 @@ final class TunnelManager: ObservableObject {
     }
 
     func start(showErrorUI: Bool = true, reconnect: Bool = false) {
+        start(showErrorUI: showErrorUI, reconnect: reconnect, allowsDelayedRetry: true)
+    }
+
+    private func start(showErrorUI: Bool, reconnect: Bool, allowsDelayedRetry: Bool) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                self.start(showErrorUI: showErrorUI, reconnect: reconnect)
+                self.start(showErrorUI: showErrorUI, reconnect: reconnect, allowsDelayedRetry: allowsDelayedRetry)
             }
             return
         }
 
         guard !isStarting else { return }
-        let targetIP = DeviceConnectionContext.targetIPAddress
-        let pairingFileURL = PairingFileStore.prepareURL()
+        let configuration = DeviceConnectionContext.Configuration()
+        let targetIP = configuration.targetIPAddress
+        let pairingFileURL = configuration.pairingFileURL
         guard FileManager.default.fileExists(atPath: pairingFileURL.path) else {
             finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
             return
         }
-        guard reconnect || !isConnected else { return }
+        guard reconnect || !isConnected || connectedConfiguration != configuration else { return }
 
         lastError = nil
         lastDiagnosis = nil
@@ -68,23 +76,43 @@ final class TunnelManager: ObservableObject {
             let result: Result<Void, NSError>
             let diagnosis: ConnectionDiagnosis?
             let notice: String?
+            let settingsChanged: Bool
             do {
-                try JITEnableContext.shared.startTunnel()
+                try JITEnableContext.shared.startTunnel(configuration: configuration)
                 result = .success(())
                 diagnosis = nil
+                settingsChanged = false
                 let conditions = targetIP == DeviceConnectionContext.defaultTargetIPAddress ? ConnectionDiagnostics.networkConditions() : nil
                 notice = ConnectionDiagnostics.connectedNotice(targetIP: targetIP, conditions: conditions)
             } catch {
                 result = .failure(error as NSError)
-                diagnosis = ConnectionDiagnostics.diagnose(error as NSError, targetIP: targetIP)
+                settingsChanged = error is CancellationError
+                diagnosis = settingsChanged ? nil : ConnectionDiagnostics.diagnose(error as NSError, targetIP: targetIP)
                 notice = nil
             }
 
             DispatchQueue.main.async {
-                if FileManager.default.fileExists(atPath: PairingFileStore.url.path) {
-                    self.finishStart(result, targetIP: targetIP, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
+                let current = DeviceConnectionContext.Configuration()
+                if !FileManager.default.fileExists(atPath: current.pairingFileURL.path) {
+                    self.finishMissingPairingFile(targetIP: current.targetIPAddress, showErrorUI: showErrorUI)
+                } else if current != configuration || settingsChanged || self.restartPending {
+                    self.isStarting = false
+                    self.restartPending = false
+                    self.start(showErrorUI: showErrorUI, reconnect: true)
+                } else if allowsDelayedRetry, diagnosis?.problem == .loopbackInterrupted {
+                    self.isRetrying = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        let settingsChanged = DeviceConnectionContext.Configuration() != configuration || self.restartPending
+                        self.restartPending = false
+                        self.isStarting = false
+                        self.start(showErrorUI: showErrorUI, reconnect: true, allowsDelayedRetry: settingsChanged)
+                    }
                 } else {
-                    self.finishMissingPairingFile(targetIP: targetIP, showErrorUI: showErrorUI)
+                    if case .success = result {
+                        self.connectedConfiguration = configuration
+                        self.connectionID = UUID()
+                    }
+                    self.finishStart(result, targetIP: targetIP, diagnosis: diagnosis, notice: notice, showErrorUI: showErrorUI)
                 }
             }
         }
@@ -93,7 +121,8 @@ final class TunnelManager: ObservableObject {
     func refreshDiagnosis() {
         guard !isStarting, !isConnected, !isRefreshingDiagnosis,
               let error = lastError, lastDiagnosis?.isLocal == true else { return }
-        let targetIP = DeviceConnectionContext.targetIPAddress
+        let configuration = DeviceConnectionContext.Configuration()
+        let targetIP = configuration.targetIPAddress
         guard targetIP == DeviceConnectionContext.defaultTargetIPAddress else { return }
         isRefreshingDiagnosis = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -101,7 +130,7 @@ final class TunnelManager: ObservableObject {
             DispatchQueue.main.async {
                 self.isRefreshingDiagnosis = false
                 guard !self.isStarting, !self.isConnected, self.lastError === error,
-                      DeviceConnectionContext.targetIPAddress == targetIP else { return }
+                      DeviceConnectionContext.Configuration() == configuration else { return }
                 self.lastDiagnosis = diagnosis
             }
         }
@@ -109,6 +138,7 @@ final class TunnelManager: ObservableObject {
 
     private func finishStart(_ result: Result<Void, NSError>, targetIP: String, diagnosis: ConnectionDiagnosis?,
                              notice: String? = nil, showErrorUI: Bool) {
+        isRetrying = false
         isStarting = false
         if restartPending {
             restartPending = false
