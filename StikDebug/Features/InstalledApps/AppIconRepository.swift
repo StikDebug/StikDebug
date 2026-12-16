@@ -3,6 +3,7 @@
 //  StikDebug
 //
 
+import CryptoKit
 import SwiftUI
 import UIKit
 
@@ -19,47 +20,51 @@ enum AppIconRepository {
     private static let registry = IconFetchRegistry()
     private static let appGroupIdentifier = "group.com.stik.sj"
 
-    static func cachedImage(for bundleID: String) -> UIImage? {
-        memory.object(forKey: bundleID as NSString)
+    static func cachedImage(for bundleID: String, targetIP: String) -> UIImage? {
+        memory.object(forKey: cacheKey(for: bundleID, targetIP: targetIP) as NSString)
     }
 
-    static func image(for bundleID: String) async -> UIImage? {
-        if let memoryImage = cachedImage(for: bundleID) {
+    static func image(for bundleID: String, configuration: DeviceConnectionContext.Configuration) async -> UIImage? {
+        let key = cacheKey(for: bundleID, targetIP: configuration.targetIPAddress)
+        if let memoryImage = memory.object(forKey: key as NSString) {
             return memoryImage
         }
 
-        if let diskImage = await loadFromDisk(bundleID: bundleID) {
-            storeInMemory(diskImage, for: bundleID)
+        if let diskImage = await loadFromDisk(cacheKey: key) {
+            storeInMemory(diskImage, cacheKey: key)
             return diskImage
         }
 
-        return await fetchAndStore(bundleID: bundleID)
+        return await fetchAndStore(bundleID: bundleID, configuration: configuration, cacheKey: key)
     }
 
     static func prefetch(bundleIDs: [String]) {
+        let configuration = DeviceConnectionContext.Configuration()
         for bundleID in Set(bundleIDs) {
             Task.detached(priority: .utility) {
-                _ = await image(for: bundleID)
+                _ = await image(for: bundleID, configuration: configuration)
             }
         }
     }
 
-    private static func fetchAndStore(bundleID: String) async -> UIImage? {
-        let task = await registry.task(for: bundleID) {
+    private static func fetchAndStore(
+        bundleID: String, configuration: DeviceConnectionContext.Configuration, cacheKey: String
+    ) async -> UIImage? {
+        let task = await registry.task(for: cacheKey) {
             Task.detached(priority: .utility) {
                 await fetchSemaphore.acquire()
 
                 let result: UIImage?
-                if let fetched = await fetchFromSource(bundleID: bundleID) {
+                if let fetched = await fetchFromSource(bundleID: bundleID, configuration: configuration) {
                     let prepared = prepareForDisplay(fetched)
-                    store(prepared, for: bundleID)
+                    store(prepared, cacheKey: cacheKey)
                     result = prepared
                 } else {
                     result = nil
                 }
 
                 await fetchSemaphore.release()
-                await registry.clear(bundleID: bundleID)
+                await registry.clear(cacheKey: cacheKey)
                 return result
             }
         }
@@ -67,20 +72,28 @@ enum AppIconRepository {
         return await task.value
     }
 
-    private static func fetchFromSource(bundleID: String) async -> UIImage? {
+    private static func fetchFromSource(
+        bundleID: String, configuration: DeviceConnectionContext.Configuration
+    ) async -> UIImage? {
         await withCheckedContinuation { continuation in
-            AppStoreIconFetcher.getIcon(for: bundleID) { image in
+            AppStoreIconFetcher.getIcon(for: bundleID, configuration: configuration) { image in
                 continuation.resume(returning: image)
             }
         }
     }
 
-    private static func loadFromDisk(bundleID: String) async -> UIImage? {
+    private static func cacheKey(for bundleID: String, targetIP: String) -> String {
+        guard targetIP != DeviceConnectionContext.defaultTargetIPAddress else { return bundleID }
+        let targetHash = SHA256.hash(data: Data(targetIP.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(targetHash).\(bundleID)"
+    }
+
+    private static func loadFromDisk(cacheKey: String) async -> UIImage? {
         let imageScale = await MainActor.run { UIScreen.main.scale }
 
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
             diskQueue.async {
-                guard let url = iconURL(for: bundleID),
+                guard let url = iconURL(for: cacheKey),
                       FileManager.default.fileExists(atPath: url.path) else {
                     continuation.resume(returning: nil)
                     return
@@ -103,18 +116,18 @@ enum AppIconRepository {
         }
     }
 
-    private static func store(_ image: UIImage, for bundleID: String) {
-        storeInMemory(image, for: bundleID)
-        storeOnDisk(image, bundleID: bundleID)
+    private static func store(_ image: UIImage, cacheKey: String) {
+        storeInMemory(image, cacheKey: cacheKey)
+        storeOnDisk(image, cacheKey: cacheKey)
     }
 
-    private static func storeInMemory(_ image: UIImage, for bundleID: String) {
-        memory.setObject(image, forKey: bundleID as NSString, cost: memoryCost(for: image))
+    private static func storeInMemory(_ image: UIImage, cacheKey: String) {
+        memory.setObject(image, forKey: cacheKey as NSString, cost: memoryCost(for: image))
     }
 
-    private static func storeOnDisk(_ image: UIImage, bundleID: String) {
+    private static func storeOnDisk(_ image: UIImage, cacheKey: String) {
         diskQueue.async {
-            guard let url = iconURL(for: bundleID),
+            guard let url = iconURL(for: cacheKey),
                   let data = image.pngData() else {
                 return
             }
@@ -123,9 +136,9 @@ enum AppIconRepository {
         }
     }
 
-    private static func iconURL(for bundleID: String) -> URL? {
+    private static func iconURL(for cacheKey: String) -> URL? {
         guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier),
-              let fileName = cacheFileName(for: bundleID) else {
+              let fileName = cacheFileName(for: cacheKey) else {
             return nil
         }
 
@@ -139,9 +152,9 @@ enum AppIconRepository {
         return directory.appendingPathComponent(fileName)
     }
 
-    private static func cacheFileName(for bundleID: String) -> String? {
+    private static func cacheFileName(for cacheKey: String) -> String? {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
-        let sanitized = String(bundleID.unicodeScalars.map { scalar in
+        let sanitized = String(cacheKey.unicodeScalars.map { scalar in
             allowed.contains(scalar) ? Character(scalar) : "_"
         })
 
@@ -168,37 +181,35 @@ final class IconLoader: ObservableObject {
     @Published private(set) var image: UIImage?
 
     private let bundleID: String
+    private var configuration: DeviceConnectionContext.Configuration
     private var didStart = false
 
     init(bundleID: String) {
         self.bundleID = bundleID
-        if let cached = AppIconRepository.cachedImage(for: bundleID) {
-            image = cached
-            didStart = true
-        }
+        configuration = .init()
+        image = AppIconRepository.cachedImage(for: bundleID, targetIP: configuration.targetIPAddress)
+        didStart = image != nil
     }
 
     func beginLoading() {
-        if image != nil {
-            didStart = true
-            return
+        let target = DeviceConnectionContext.Configuration()
+        if configuration != target {
+            configuration = target
+            image = AppIconRepository.cachedImage(for: bundleID, targetIP: target.targetIPAddress)
+            didStart = image != nil
         }
-
-        guard !didStart else {
-            return
-        }
+        guard !didStart else { return }
 
         didStart = true
-        let targetID = bundleID
-
-        Task { [weak self] in
-            if let resolved = await AppIconRepository.image(for: targetID) {
-                guard let self else { return }
+        Task { [weak self, bundleID] in
+            let resolved = await AppIconRepository.image(for: bundleID, configuration: target)
+            guard let self, self.configuration == target, DeviceConnectionContext.Configuration() == target else { return }
+            if let resolved {
                 withAnimation(.linear(duration: 0.12)) {
                     self.image = resolved
                 }
             } else {
-                self?.didStart = false
+                self.didStart = false
             }
         }
     }
@@ -207,18 +218,18 @@ final class IconLoader: ObservableObject {
 private actor IconFetchRegistry {
     private var tasks: [String: Task<UIImage?, Never>] = [:]
 
-    func task(for bundleID: String, create: () -> Task<UIImage?, Never>) -> Task<UIImage?, Never> {
-        if let existing = tasks[bundleID] {
+    func task(for cacheKey: String, create: () -> Task<UIImage?, Never>) -> Task<UIImage?, Never> {
+        if let existing = tasks[cacheKey] {
             return existing
         }
 
         let task = create()
-        tasks[bundleID] = task
+        tasks[cacheKey] = task
         return task
     }
 
-    func clear(bundleID: String) {
-        tasks[bundleID] = nil
+    func clear(cacheKey: String) {
+        tasks[cacheKey] = nil
     }
 }
 

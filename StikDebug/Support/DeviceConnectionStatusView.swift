@@ -13,8 +13,7 @@ struct DeviceConnectionStatusView: View {
     var requiresJIT = false
 
     private var isPreparingJIT: Bool {
-        requiresJIT && tunnel.isConnected && !mounting.coolisMounted &&
-            (mounting.mountingThread != nil || !DeveloperDiskImageService.filesAreReady)
+        requiresJIT && tunnel.isConnected && !mounting.coolisMounted && mounting.isMounting
     }
 
     private var isWorking: Bool { tunnel.isStarting || isReadingApps || isPreparingJIT }

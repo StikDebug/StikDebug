@@ -271,11 +271,44 @@ private enum IdeviceBridge {
 }
 
 extension JITEnableContext {
-    func isDeveloperDiskImageMounted() throws -> Bool {
-        try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
+    func developerDiskImage(for configuration: DeviceConnectionContext.Configuration) throws -> DeveloperDiskImage {
+        try cachedDeveloperDiskImage(for: configuration) { adapter, handshake in
+            try IdeviceBridge.withConnectedClient(
+                fallback: "Failed to connect to lockdownd",
+                missingClientMessage: "Lockdownd client was not created",
+                connect: { lockdownd_connect_rsd(adapter, handshake, $0) },
+                cleanup: { lockdownd_client_free($0) }
+            ) { client in
+                func value(for key: String) throws -> String? {
+                    var plist: plist_t?
+                    defer { plist_free(plist) }
+                    if let error = lockdownd_get_value(client, key, nil, &plist) {
+                        throw IdeviceBridge.consumeFFIError(error, fallback: "Failed to query \(key)")
+                    }
+                    guard let plist else { return nil }
+                    return IdeviceBridge.string(from: plist_get_string_ptr(plist, nil))
+                }
+
+                guard let productType = try value(for: "ProductType") else {
+                    throw DDIDownloadError.unsupportedDevice
+                }
+                let version = try value(for: "ProductVersion")?.split(separator: ".", omittingEmptySubsequences: false)
+                guard let version, let major = version.first.flatMap({ Int($0) }),
+                      let minor = Int(version.dropFirst().first ?? "0") else {
+                    throw DDIDownloadError.invalidDeviceVersion
+                }
+                return try DeveloperDiskImage(productType: productType, majorVersion: major, minorVersion: minor)
+            }
+        }
+    }
+
+    func isDeveloperDiskImageMounted(
+        _ image: DeveloperDiskImage, configuration: DeviceConnectionContext.Configuration
+    ) throws -> Bool {
+        try withConnectedTunnel(configuration: configuration) { adapter, handshake in
             var cryptexQuerySucceeded = false
             var cryptexQueryError: NSError?
-            if DeveloperDiskImageService.usesCryptexDDI {
+            if image.usesCryptex {
                 var installed: UnsafeMutablePointer<InstalledCryptexC>?
                 defer { cryptexd_free_installed_cryptex(installed) }
                 if let ffiError = cryptexd_installed_ddi(adapter, handshake, &installed) {
@@ -298,7 +331,12 @@ extension JITEnableContext {
                     var devices: UnsafeMutablePointer<plist_t?>?
                     var deviceCount = 0
                     if let error = image_mounter_copy_devices(client, &devices, &deviceCount) {
-                        throw IdeviceBridge.consumeFFIError(error, fallback: "Failed to fetch mounted devices")
+                        let error = IdeviceBridge.consumeFFIError(error, fallback: "Failed to fetch mounted devices")
+                        // The image mounter can return GetProhibited or ImageNotMounted with no image mounted.
+                        if error.code == 14 || error.code == 29 {
+                            return false
+                        }
+                        throw error
                     }
                     if let devices {
                         for index in 0..<deviceCount {
@@ -320,7 +358,20 @@ extension JITEnableContext {
         }
     }
 
-    func installCryptexDDI(from directoryPath: String) throws {
+    func mountDeveloperDiskImage(
+        _ image: DeveloperDiskImage, from directory: URL, configuration: DeviceConnectionContext.Configuration
+    ) throws {
+        guard configuration == .init() else { throw CancellationError() }
+        try withFreshDebugTunnel(hostname: "StikDebug", configuration: configuration) { adapter, handshake in
+            if image.usesCryptex {
+                try installCryptexDDI(from: directory.path, adapter: adapter, handshake: handshake)
+            } else {
+                try mountPersonalDDI(from: directory, adapter: adapter, handshake: handshake)
+            }
+        }
+    }
+
+    private func installCryptexDDI(from directoryPath: String, adapter: OpaquePointer, handshake: OpaquePointer) throws {
         var assets: OpaquePointer?
         if let ffiError = cryptex1_assets_load(directoryPath, &assets) {
             throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to load DDI cryptex assets")
@@ -331,62 +382,58 @@ extension JITEnableContext {
         }
         defer { cryptex1_assets_free(assets) }
 
-        try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
-            if let ffiError = cryptexd_install_ddi(adapter, handshake, assets, nil) {
-                throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to install DDI cryptex")
-            }
+        if let ffiError = cryptexd_install_ddi(adapter, handshake, assets, nil) {
+            throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to install DDI cryptex")
         }
     }
 
-    func mountPersonalDDI(withImagePath imagePath: String, trustcachePath: String, manifestPath: String) throws {
-        let imageData = try IdeviceBridge.mappedFileData(atPath: imagePath, description: "developer disk image")
-        let trustcacheData = try IdeviceBridge.mappedFileData(atPath: trustcachePath, description: "developer disk image trust cache")
-        let manifestData = try IdeviceBridge.mappedFileData(atPath: manifestPath, description: "developer disk image manifest")
+    private func mountPersonalDDI(from directory: URL, adapter: OpaquePointer, handshake: OpaquePointer) throws {
+        let imageData = try IdeviceBridge.mappedFileData(atPath: directory.appendingPathComponent("Image.dmg").path, description: "developer disk image")
+        let trustcacheData = try IdeviceBridge.mappedFileData(atPath: directory.appendingPathComponent("Image.dmg.trustcache").path, description: "developer disk image trust cache")
+        let manifestData = try IdeviceBridge.mappedFileData(atPath: directory.appendingPathComponent("BuildManifest.plist").path, description: "developer disk image manifest")
 
-        try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
-            let uniqueChipID = try IdeviceBridge.withConnectedClient(
-                fallback: "Failed to connect to lockdownd",
-                missingClientMessage: "Lockdownd client was not created",
-                connect: { lockdownd_connect_rsd(adapter, handshake, $0) },
-                cleanup: { lockdownd_client_free($0) }
-            ) { lockdownClient in
-                var uniqueChipIDPlist: plist_t?
-                if let ffiError = lockdownd_get_value(lockdownClient, "UniqueChipID", nil, &uniqueChipIDPlist) {
-                    throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to query UniqueChipID")
-                }
-                defer { plist_free(uniqueChipIDPlist) }
-                return try IdeviceBridge.uint64Value(from: uniqueChipIDPlist, fieldName: "UniqueChipID")
+        let uniqueChipID = try IdeviceBridge.withConnectedClient(
+            fallback: "Failed to connect to lockdownd",
+            missingClientMessage: "Lockdownd client was not created",
+            connect: { lockdownd_connect_rsd(adapter, handshake, $0) },
+            cleanup: { lockdownd_client_free($0) }
+        ) { lockdownClient in
+            var uniqueChipIDPlist: plist_t?
+            if let ffiError = lockdownd_get_value(lockdownClient, "UniqueChipID", nil, &uniqueChipIDPlist) {
+                throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to query UniqueChipID")
             }
+            defer { plist_free(uniqueChipIDPlist) }
+            return try IdeviceBridge.uint64Value(from: uniqueChipIDPlist, fieldName: "UniqueChipID")
+        }
 
-            try IdeviceBridge.withConnectedClient(
-                fallback: "Failed to connect to image mounter",
-                missingClientMessage: "Image mounter client was not created",
-                connect: { image_mounter_connect_rsd(adapter, handshake, $0) },
-                cleanup: { image_mounter_free($0) }
-            ) { imageMounterClient in
-                let ffiError = imageData.withUnsafeBytes { imageBuffer in
-                    trustcacheData.withUnsafeBytes { trustcacheBuffer in
-                        manifestData.withUnsafeBytes { manifestBuffer in
-                            image_mounter_mount_personalized_rsd(
-                                imageMounterClient,
-                                adapter,
-                                handshake,
-                                imageBuffer.bindMemory(to: UInt8.self).baseAddress,
-                                imageData.count,
-                                trustcacheBuffer.bindMemory(to: UInt8.self).baseAddress,
-                                trustcacheData.count,
-                                manifestBuffer.bindMemory(to: UInt8.self).baseAddress,
-                                manifestData.count,
-                                nil,
-                                uniqueChipID
-                            )
-                        }
+        try IdeviceBridge.withConnectedClient(
+            fallback: "Failed to connect to image mounter",
+            missingClientMessage: "Image mounter client was not created",
+            connect: { image_mounter_connect_rsd(adapter, handshake, $0) },
+            cleanup: { image_mounter_free($0) }
+        ) { imageMounterClient in
+            let ffiError = imageData.withUnsafeBytes { imageBuffer in
+                trustcacheData.withUnsafeBytes { trustcacheBuffer in
+                    manifestData.withUnsafeBytes { manifestBuffer in
+                        image_mounter_mount_personalized_rsd(
+                            imageMounterClient,
+                            adapter,
+                            handshake,
+                            imageBuffer.bindMemory(to: UInt8.self).baseAddress,
+                            imageData.count,
+                            trustcacheBuffer.bindMemory(to: UInt8.self).baseAddress,
+                            trustcacheData.count,
+                            manifestBuffer.bindMemory(to: UInt8.self).baseAddress,
+                            manifestData.count,
+                            nil,
+                            uniqueChipID
+                        )
                     }
                 }
+            }
 
-                if let ffiError {
-                    throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to mount personalized DDI")
-                }
+            if let ffiError {
+                throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to mount personalized DDI")
             }
         }
     }
@@ -604,8 +651,37 @@ extension JITEnableContext {
         }
     }
 
-    func getAppIcon(withBundleId bundleId: String) throws -> UIImage {
-        try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
+    func getAppIcon(withBundleId bundleID: String, configuration: DeviceConnectionContext.Configuration) throws -> UIImage {
+        guard configuration == .init() else { throw CancellationError() }
+        try ensureTunnel()
+
+        if (try? developerDiskImage(for: configuration))?.isAppleTV == true {
+            return try withConnectedTunnel(configuration: configuration) { adapter, handshake in
+                try IdeviceBridge.withConnectedClient(
+                    fallback: "Failed to connect to CoreDevice Icon Service",
+                    missingClientMessage: "CoreDevice Icon Service client was not created",
+                    connect: { icon_service_connect_rsd(adapter, handshake, $0) },
+                    cleanup: { icon_service_free($0) }
+                ) { client in
+                    var icon: UnsafeMutablePointer<AppIconC>?
+                    defer { icon_service_free_icon(icon) }
+                    if let error = icon_service_fetch_icon(client, bundleID, nil, 160, 90, 2, 0, &icon) {
+                        throw IdeviceBridge.consumeFFIError(error, fallback: "Failed to fetch CoreDevice app icon")
+                    }
+
+                    guard let icon, icon.pointee.is_placeholder == 0,
+                          let bytes = icon.pointee.png_data,
+                          let length = Int(exactly: icon.pointee.png_data_len), length > 0,
+                          let image = UIImage(data: Data(bytes: bytes, count: length)) else {
+                        throw IdeviceBridge.makeError(message: "CoreDevice Icon Service returned no usable artwork")
+                    }
+                    return image
+                }
+            }
+        }
+
+        guard configuration == .init() else { throw CancellationError() }
+        return try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
             try IdeviceBridge.withConnectedClient(
                 fallback: "Failed to connect to SpringBoard Services",
                 missingClientMessage: "SpringBoard Services client was not created",
@@ -614,7 +690,7 @@ extension JITEnableContext {
             ) { client in
                 var rawIconData: UnsafeMutableRawPointer?
                 var rawIconLength = 0
-                if let ffiError = springboard_services_get_icon(client, bundleId, &rawIconData, &rawIconLength) {
+                if let ffiError = springboard_services_get_icon(client, bundleID, &rawIconData, &rawIconLength) {
                     throw IdeviceBridge.consumeFFIError(ffiError, fallback: "Failed to get app icon")
                 }
 

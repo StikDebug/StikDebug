@@ -20,9 +20,6 @@ struct StikDebugApp: App {
     var body: some Scene {
         WindowGroup {
             MainTabView()
-                .task {
-                    await downloadMissingDeveloperDiskImageFiles()
-                }
                 .onChange(of: scenePhase) { _, newPhase in
                     handleScenePhaseChange(newPhase)
                 }
@@ -47,21 +44,6 @@ struct StikDebugApp: App {
             }
         default:
             break
-        }
-    }
-
-    private func downloadMissingDeveloperDiskImageFiles() async {
-        do {
-            try await DeveloperDiskImageService.shared.downloadMissingFiles()
-            MountingProgress.shared.pubMount()
-        } catch {
-            await MainActor.run {
-                showAlert(
-                    title: "An Error has Occurred".localized,
-                    message: "[Download DDI Error]: \(error.localizedDescription)",
-                    showOk: true
-                )
-            }
         }
     }
 }

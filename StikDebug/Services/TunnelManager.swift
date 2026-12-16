@@ -155,7 +155,7 @@ final class TunnelManager: ObservableObject {
             isConnected = true
             setConnectionNotice(notice)
             LogManager.shared.addInfoLog("Tunnel connected successfully")
-            mountDeveloperDiskImageIfNeeded()
+            MountingProgress.shared.pubMount()
         case .failure(let error):
             setConnectionNotice(nil)
             hasConnectedThisSession = false
@@ -190,11 +190,6 @@ final class TunnelManager: ObservableObject {
         }
         noticeDismissal = dismissal
         DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: dismissal)
-    }
-
-    private func mountDeveloperDiskImageIfNeeded() {
-        guard DeveloperDiskImageService.filesAreReady else { return }
-        MountingProgress.shared.pubMount()
     }
 
     private func handleStartFailure(_ error: NSError, showErrorUI: Bool) {

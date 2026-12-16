@@ -15,6 +15,7 @@ struct AppButton: View {
     @Binding var favoriteApps: [String]
 
     @AppStorage("loadAppIconsOnJIT") private var loadAppIconsOnJIT = true
+    @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
     @AppStorage("enableAdvancedOptions") private var enableAdvancedOptions = false
 
     var onSelectApp: (String, String) -> Void
@@ -120,7 +121,7 @@ struct AppButton: View {
                 showScriptPicker = false
             }
         }
-        .onAppear(perform: beginIconLoadingIfNeeded)
+        .task(id: targetDeviceIP) { beginIconLoadingIfNeeded() }
         .onChange(of: loadAppIconsOnJIT) { _, newValue in
             if newValue {
                 iconLoader.beginLoading()
@@ -245,6 +246,7 @@ struct LaunchAppRow: View {
     var launchAction: () -> Void
 
     @AppStorage("loadAppIconsOnJIT") private var loadAppIconsOnJIT = true
+    @AppStorage(UserDefaults.Keys.targetDeviceIP) private var targetDeviceIP = DeviceConnectionContext.defaultTargetIPAddress
     @StateObject private var iconLoader: IconLoader
 
     init(
@@ -299,7 +301,7 @@ struct LaunchAppRow: View {
         }
         .buttonStyle(.plain)
         .disabled(isLaunching)
-        .onAppear(perform: beginIconLoadingIfNeeded)
+        .task(id: targetDeviceIP) { beginIconLoadingIfNeeded() }
         .onChange(of: loadAppIconsOnJIT) { _, newValue in
             if newValue {
                 iconLoader.beginLoading()
@@ -338,11 +340,15 @@ private struct AppIconView: View {
     var body: some View {
         Group {
             if let image {
+                let isLandscape = image.size.width > image.size.height
+                let width: CGFloat = isLandscape ? 72 : 54
+                let height = isLandscape ? width * image.size.height / image.size.width : 54
+
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 54, height: 54)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: isLandscape ? 6 : 12, style: .continuous))
                     .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 1.5)
                     .transition(.opacity.combined(with: .scale))
             } else {

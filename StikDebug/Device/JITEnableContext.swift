@@ -300,6 +300,7 @@ final class JITEnableContext {
     private let tunnelLock = NSLock()
     private var tunnelAttempt: TunnelAttempt?
     private var tunnelConfiguration: DeviceConnectionContext.Configuration?
+    private var connectedDeveloperDiskImage: DeveloperDiskImage?
 
     private final class TunnelAttempt {
         let configuration: DeviceConnectionContext.Configuration
@@ -526,6 +527,7 @@ final class JITEnableContext {
             adapter = tunnel.adapter
             handshake = tunnel.handshake
             tunnelConfiguration = configuration
+            connectedDeveloperDiskImage = nil
             tunnelLock.unlock()
         } catch {
             attempt.error = error
@@ -540,6 +542,33 @@ final class JITEnableContext {
         tunnelLock.unlock()
         if !canReuseTunnel {
             try startTunnel(configuration: configuration)
+        }
+    }
+
+    func withConnectedTunnel<T>(
+        configuration: DeviceConnectionContext.Configuration,
+        _ body: (OpaquePointer, OpaquePointer) throws -> T
+    ) throws -> T {
+        tunnelLock.lock()
+        defer { tunnelLock.unlock() }
+
+        guard tunnelConfiguration == configuration, let adapter, let handshake else {
+            throw CancellationError()
+        }
+        return try body(adapter, handshake)
+    }
+
+    func cachedDeveloperDiskImage(
+        for configuration: DeviceConnectionContext.Configuration,
+        resolve: (OpaquePointer, OpaquePointer) throws -> DeveloperDiskImage
+    ) throws -> DeveloperDiskImage {
+        try withConnectedTunnel(configuration: configuration) { adapter, handshake in
+            if let connectedDeveloperDiskImage {
+                return connectedDeveloperDiskImage
+            }
+            let image = try resolve(adapter, handshake)
+            connectedDeveloperDiskImage = image
+            return image
         }
     }
 

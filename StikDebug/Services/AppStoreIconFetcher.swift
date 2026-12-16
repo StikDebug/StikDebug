@@ -9,22 +9,16 @@
 import UIKit
 
 class AppStoreIconFetcher {
-    private static var cache = [String: UIImage]()
     private static let queue = DispatchQueue(label: "com.stik.stikdebug.iconFetchQueue", attributes: .concurrent)
 
-    static func getIcon(for bundleID: String, completion: @escaping (UIImage?) -> Void) {
-        if let icon = cache[bundleID] {
-            completion(icon)
-            return
-        }
-
+    static func getIcon(
+        for bundleID: String, configuration: DeviceConnectionContext.Configuration,
+        completion: @escaping (UIImage?) -> Void
+    ) {
         queue.async {
-            let icon = try? JITEnableContext.shared.getAppIcon(withBundleId: bundleID)
+            let icon = try? JITEnableContext.shared.getAppIcon(withBundleId: bundleID, configuration: configuration)
             DispatchQueue.main.async {
-                if let img = icon {
-                    cache[bundleID] = img
-                }
-                completion(icon)
+                completion(DeviceConnectionContext.Configuration() == configuration ? icon : nil)
             }
         }
     }
