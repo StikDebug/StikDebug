@@ -43,7 +43,15 @@ final class SystemLogStream: ObservableObject {
         }
     }
 
+    /// The lowercased "Filter logs" text. While it is set, trimming drops the
+    /// oldest entries that don't match it before any that do, so matches
+    /// outlive the lines around them.
+    var filterQuery: String = ""
+
     private let maxEntries = 1500
+    /// How far pendingEntries may grow past maxEntries before it is trimmed,
+    /// so a paused stream doesn't rescan every buffered line on each new one.
+    private let pendingTrimSlack = 256
     private var pendingEntries: [Entry] = []
     private var flushTimer: Timer?
     private var retryTimer: Timer?
@@ -124,8 +132,8 @@ final class SystemLogStream: ObservableObject {
 
         let entry = Entry(timestamp: Date(), message: prettify(line: trimmed), raw: trimmed)
         pendingEntries.append(entry)
-        if pendingEntries.count > maxEntries {
-            pendingEntries.removeFirst(pendingEntries.count - maxEntries)
+        if pendingEntries.count > maxEntries + pendingTrimSlack {
+            pendingEntries = trimToLimit(pendingEntries)
         }
         // Batching is handled by batchTimer / scheduleFlushIfNeeded
         if updateInterval > 0 {
@@ -160,11 +168,37 @@ final class SystemLogStream: ObservableObject {
 
     private func flushAllPending() {
         guard !pendingEntries.isEmpty else { return }
-        entries.append(contentsOf: pendingEntries)
+        var all = entries
+        all.append(contentsOf: pendingEntries)
         pendingEntries.removeAll()
-        if entries.count > maxEntries {
-            entries.removeFirst(entries.count - maxEntries)
+        entries = trimToLimit(all)
+    }
+
+    /// Cuts a list down to maxEntries, oldest first. With a filter set, the
+    /// oldest non-matching entries go first; matching ones go only when
+    /// matches alone are over the limit.
+    private func trimToLimit(_ list: [Entry]) -> [Entry] {
+        let excess = list.count - maxEntries
+        guard excess > 0 else { return list }
+        let query = filterQuery
+        guard !query.isEmpty else { return Array(list.dropFirst(excess)) }
+
+        let matches = list.map { $0.searchableRaw.contains(query) }
+        let nonMatching = matches.lazy.filter { !$0 }.count
+        var dropOther = min(excess, nonMatching)
+        var dropMatching = excess - dropOther
+        var kept: [Entry] = []
+        kept.reserveCapacity(maxEntries)
+        for (entry, isMatch) in zip(list, matches) {
+            if isMatch {
+                if dropMatching > 0 { dropMatching -= 1; continue }
+            } else if dropOther > 0 {
+                dropOther -= 1
+                continue
+            }
+            kept.append(entry)
         }
+        return kept
     }
 
     private func prettify(line: String) -> String {
