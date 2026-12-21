@@ -386,7 +386,7 @@ struct ProfileView: View {
                 }
             }
 
-            let groupedProfiles = Dictionary(grouping: validProfiles) { profileIdentifier(from: $0) }
+            let groupedProfiles = Dictionary(grouping: validProfiles) { ProfileMatcher.profileIdentifier(from: $0) }
                 .mapValues { profiles in
                     profiles.sorted { lhs, rhs in
                         let leftDate = lhs.expirationDate ?? .distantPast
@@ -398,7 +398,7 @@ struct ProfileView: View {
             let wildcardGroups = groupedProfiles.filter { $0.key.contains("*") }
             let appsSorted = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             let computedEntries = appsSorted.map { app in
-                let matches = profileMatches(for: app, groupedProfiles: groupedProfiles, wildcardProfiles: wildcardGroups)
+                let matches = ProfileMatcher.profileMatches(for: app, groupedProfiles: groupedProfiles, wildcardProfiles: wildcardGroups)
                 return AppProfileStatus(app: app, profileMatches: matches)
             }
             
@@ -424,110 +424,6 @@ struct ProfileView: View {
         }
     }
     
-    
-    private func profileMatches(for app: SideloadedApp, groupedProfiles: [String: [Profile]], wildcardProfiles: [String: [Profile]]) -> [ProfileMatch] {
-        let targetIdentifier = app.applicationIdentifier ?? app.bundleId
-        var collected: [Profile] = []
-        if let direct = groupedProfiles[targetIdentifier] {
-            collected.append(contentsOf: direct)
-        }
-        if targetIdentifier != app.bundleId, let bundleMatches = groupedProfiles[app.bundleId] {
-            collected.append(contentsOf: bundleMatches)
-        }
-        for (pattern, profiles) in wildcardProfiles {
-            if wildcardMatch(pattern, value: targetIdentifier) || wildcardMatch(pattern, value: app.bundleId) {
-                collected.append(contentsOf: profiles)
-            }
-        }
-        var seen = Set<String>()
-        let uniqueProfiles = collected.filter { profile in
-            guard !profile.uuid.isEmpty else { return false }
-            let inserted = seen.insert(profile.uuid).inserted
-            return inserted
-        }
-        let matches = uniqueProfiles.map { profile -> ProfileMatch in
-            let profileEntitlements = entitlements(from: profile)
-            let missing = missingEntitlements(appEntitlements: app.entitlements, profileEntitlements: profileEntitlements)
-            return ProfileMatch(profile: profile, missingEntitlements: missing)
-        }
-        return matches.sorted { lhs, rhs in
-            let leftDate = lhs.profile.expirationDate ?? .distantPast
-            let rightDate = rhs.profile.expirationDate ?? .distantPast
-            return leftDate > rightDate
-        }
-    }
-    
-    // MARK: - Entitlement helpers
-    
-    private func profileIdentifier(from profile: Profile) -> String {
-        entitlements(from: profile)["application-identifier"] as? String ?? profile.appId
-    }
-    
-    private func entitlements(from profile: Profile) -> [String: Any] {
-        profile.plistDict?["Entitlements"] as? [String: Any] ?? [:]
-    }
-    
-    private func missingEntitlements(appEntitlements: [String: Any], profileEntitlements: [String: Any]) -> [MissingNode] {
-        var missing: [MissingNode] = []
-        for (key, appValue) in appEntitlements {
-            guard let profileValue = profileEntitlements[key] else {
-                missing.append(MissingNode(name: key, children: []))
-                continue
-            }
-            if let node = diffEntitlement(name: key, appValue: appValue, profileValue: profileValue) {
-                missing.append(node)
-            }
-        }
-        return missing.sorted { $0.name < $1.name }
-    }
-    
-    private func diffEntitlement(name: String, appValue: Any, profileValue: Any) -> MissingNode? {
-        switch (profileValue, appValue) {
-        case let (p as String, a as String):
-            return wildcardMatch(p, value: a) ? nil : MissingNode(name: name, children: [])
-        case let (p as [Any], a as [Any]):
-            let aStrings = a.compactMap { normalizedString(from: $0) }
-            let pStrings = p.compactMap { normalizedString(from: $0) }
-            let missingValues = aStrings.filter { target in
-                !pStrings.contains(where: { wildcardMatch($0, value: target) })
-            }
-            guard !missingValues.isEmpty else { return nil }
-            let children = missingValues.map { MissingNode(name: $0, children: []) }
-            return MissingNode(name: name, children: children)
-        case let (p as [Any], a):
-            let aString = normalizedString(from: a)
-            let pStrings = p.compactMap { normalizedString(from: $0) }
-            if let aString, pStrings.contains(where: { wildcardMatch($0, value: aString) }) {
-                return nil
-            }
-            return MissingNode(name: name, children: aString.map { [MissingNode(name: $0, children: [])] } ?? [])
-        case let (p as [String: Any], a as [String: Any]):
-            let childMissing = missingEntitlements(appEntitlements: a, profileEntitlements: p)
-            return childMissing.isEmpty ? nil : MissingNode(name: name, children: childMissing)
-        case let (p as NSNumber, a as NSNumber):
-            return p == a ? nil : MissingNode(name: name, children: [])
-        case let (p as Bool, a as Bool):
-            return p == a ? nil : MissingNode(name: name, children: [])
-        default:
-            if let pObj = profileValue as? NSObject, let aObj = appValue as? NSObject, pObj == aObj {
-                return nil
-            }
-            return MissingNode(name: name, children: [])
-        }
-    }
-    
-    private func wildcardMatch(_ pattern: String, value: String) -> Bool {
-        let escaped = NSRegularExpression.escapedPattern(for: pattern)
-            .replacingOccurrences(of: "\\*", with: ".*")
-        let regex = "^" + escaped + "$"
-        return value.range(of: regex, options: .regularExpression) != nil
-    }
-    
-    private func normalizedString(from value: Any) -> String? {
-        if let str = value as? String { return str }
-        if let num = value as? NSNumber { return num.stringValue }
-        return nil
-    }
     
     private func removeProfilePrompt(entry: Profile) {
         removeTargetName = entry.appName
@@ -679,5 +575,165 @@ private struct AppProfileStatus: Identifiable {
         self.bundleId = appId
         self.profileMatches = profiles.map { ProfileMatch(profile: $0, missingEntitlements: []) }
         self.entitlements = [:]
+    }
+}
+
+// Shared by the existing App Expiry view and the read-only shortcut.
+private enum ProfileMatcher {
+    static func profileMatches(for app: SideloadedApp, groupedProfiles: [String: [Profile]], wildcardProfiles: [String: [Profile]]) -> [ProfileMatch] {
+        let targetIdentifier = app.applicationIdentifier ?? app.bundleId
+        var collected: [Profile] = []
+        if let direct = groupedProfiles[targetIdentifier] {
+            collected.append(contentsOf: direct)
+        }
+        if targetIdentifier != app.bundleId, let bundleMatches = groupedProfiles[app.bundleId] {
+            collected.append(contentsOf: bundleMatches)
+        }
+        for (pattern, profiles) in wildcardProfiles {
+            if wildcardMatch(pattern, value: targetIdentifier) || wildcardMatch(pattern, value: app.bundleId) {
+                collected.append(contentsOf: profiles)
+            }
+        }
+        var seen = Set<String>()
+        let uniqueProfiles = collected.filter { profile in
+            guard !profile.uuid.isEmpty else { return false }
+            let inserted = seen.insert(profile.uuid).inserted
+            return inserted
+        }
+        let matches = uniqueProfiles.map { profile -> ProfileMatch in
+            let profileEntitlements = entitlements(from: profile)
+            let missing = missingEntitlements(appEntitlements: app.entitlements, profileEntitlements: profileEntitlements)
+            return ProfileMatch(profile: profile, missingEntitlements: missing)
+        }
+        return matches.sorted { lhs, rhs in
+            let leftDate = lhs.profile.expirationDate ?? .distantPast
+            let rightDate = rhs.profile.expirationDate ?? .distantPast
+            return leftDate > rightDate
+        }
+    }
+
+    // MARK: - Entitlement helpers
+
+    static func profileIdentifier(from profile: Profile) -> String {
+        entitlements(from: profile)["application-identifier"] as? String ?? profile.appId
+    }
+
+    private static func entitlements(from profile: Profile) -> [String: Any] {
+        profile.plistDict?["Entitlements"] as? [String: Any] ?? [:]
+    }
+
+    private static func missingEntitlements(appEntitlements: [String: Any], profileEntitlements: [String: Any]) -> [MissingNode] {
+        var missing: [MissingNode] = []
+        for (key, appValue) in appEntitlements {
+            guard let profileValue = profileEntitlements[key] else {
+                missing.append(MissingNode(name: key, children: []))
+                continue
+            }
+            if let node = diffEntitlement(name: key, appValue: appValue, profileValue: profileValue) {
+                missing.append(node)
+            }
+        }
+        return missing.sorted { $0.name < $1.name }
+    }
+
+    private static func diffEntitlement(name: String, appValue: Any, profileValue: Any) -> MissingNode? {
+        switch (profileValue, appValue) {
+        case let (p as String, a as String):
+            return wildcardMatch(p, value: a) ? nil : MissingNode(name: name, children: [])
+        case let (p as [Any], a as [Any]):
+            let aStrings = a.compactMap { normalizedString(from: $0) }
+            let pStrings = p.compactMap { normalizedString(from: $0) }
+            let missingValues = aStrings.filter { target in
+                !pStrings.contains(where: { wildcardMatch($0, value: target) })
+            }
+            guard !missingValues.isEmpty else { return nil }
+            let children = missingValues.map { MissingNode(name: $0, children: []) }
+            return MissingNode(name: name, children: children)
+        case let (p as [Any], a):
+            let aString = normalizedString(from: a)
+            let pStrings = p.compactMap { normalizedString(from: $0) }
+            if let aString, pStrings.contains(where: { wildcardMatch($0, value: aString) }) {
+                return nil
+            }
+            return MissingNode(name: name, children: aString.map { [MissingNode(name: $0, children: [])] } ?? [])
+        case let (p as [String: Any], a as [String: Any]):
+            let childMissing = missingEntitlements(appEntitlements: a, profileEntitlements: p)
+            return childMissing.isEmpty ? nil : MissingNode(name: name, children: childMissing)
+        case let (p as NSNumber, a as NSNumber):
+            return p == a ? nil : MissingNode(name: name, children: [])
+        case let (p as Bool, a as Bool):
+            return p == a ? nil : MissingNode(name: name, children: [])
+        default:
+            if let pObj = profileValue as? NSObject, let aObj = appValue as? NSObject, pObj == aObj {
+                return nil
+            }
+            return MissingNode(name: name, children: [])
+        }
+    }
+
+    static func wildcardMatch(_ pattern: String, value: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: pattern)
+            .replacingOccurrences(of: "\\*", with: ".*")
+        let regex = "^" + escaped + "$"
+        return value.range(of: regex, options: .regularExpression) != nil
+    }
+
+    private static func normalizedString(from value: Any) -> String? {
+        if let str = value as? String { return str }
+        if let num = value as? NSNumber { return num.stringValue }
+        return nil
+    }
+
+}
+
+// Uses only the same read methods as App Expiry; never installs/removes a profile.
+enum SigningStatusReader {
+    static func read(bundleID: String) -> SigningStatusReport {
+        let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configuration = DeviceConnectionContext.Configuration()
+        guard !target.isEmpty else {
+            return .failure(bundleID: target, status: "check_failed", message: "Enter the exact bundle identifier from App Expiry.")
+        }
+        guard configuration.targetIPAddress == DeviceConnectionContext.defaultTargetIPAddress else {
+            return .failure(bundleID: target, status: "check_failed", message: "Select this device in StikDebug before running the shortcut.")
+        }
+        do {
+            // These calls establish/reuse the configured tunnel themselves.
+            let context = JITEnableContext.shared
+            let rawApps = try context.getSideloadedApps()
+            let matches = rawApps.compactMap { item -> SideloadedApp? in
+                guard let dict = item as? [String: Any] else { return nil }
+                return SideloadedApp(dictionary: dict)
+            }.filter { $0.bundleId == target }
+            guard matches.count == 1, let app = matches.first else {
+                return .failure(bundleID: target, status: "app_not_found", message: "The exact bundle identifier was not uniquely found in the installed sideloaded apps.")
+            }
+            guard let identifier = app.applicationIdentifier, !identifier.isEmpty, !app.entitlements.isEmpty else {
+                return .failure(bundleID: target, status: "check_failed", message: "Installed app entitlements could not be read.")
+            }
+            let profiles = try context.fetchAllProfiles().map { Profile(data: $0) }
+            guard configuration == DeviceConnectionContext.Configuration() else {
+                return .failure(bundleID: target, status: "check_failed", message: "Device connection configuration changed during the check.")
+            }
+            // Unlike the UI, don't confirm a renewal after a partial decode failure.
+            guard profiles.allSatisfy({ $0.decodeError == nil && $0.plistDict != nil }) else {
+                return .failure(bundleID: target, status: "check_failed", message: "One or more installed profiles could not be decoded.")
+            }
+            let grouped = Dictionary(grouping: profiles) { ProfileMatcher.profileIdentifier(from: $0) }
+            let wildcardGroups = grouped.filter { $0.key.contains("*") }
+            let profileMatches = ProfileMatcher.profileMatches(for: app, groupedProfiles: grouped, wildcardProfiles: wildcardGroups)
+            let candidates = profileMatches.compactMap { match -> SigningProfileCandidate? in
+                // Require the full signed app identifier to match, not a bare bundle ID.
+                let profileID = ProfileMatcher.profileIdentifier(from: match.profile)
+                guard ProfileMatcher.wildcardMatch(profileID, value: identifier) else { return nil }
+                return SigningProfileCandidate(uuid: match.profile.uuid, expiration: match.profile.expirationDate,
+                                               missingKeys: match.missingEntitlements.map(\.name))
+            }
+            return .evaluate(bundleID: target, candidates: candidates)
+        } catch {
+            // Return a safe machine-readable error rather than an invented date or a profile dump.
+            let failure = error as NSError
+            return .failure(bundleID: target, status: "check_failed", message: "Device/profile query failed (code \(failure.code)). Check the pairing file and loopback VPN.")
+        }
     }
 }

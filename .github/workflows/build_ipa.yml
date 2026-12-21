@@ -34,6 +34,11 @@ jobs:
         with:
           xcode-version: '27.1'
 
+      - name: Run signing status tests
+        run: |
+          xcrun swiftc StikDebug/Support/SigningStatusReport.swift tests/main.swift -o /tmp/signing-status-tests
+          /tmp/signing-status-tests
+
       - name: 3. Compile Project Archive
         run: |
           xcodebuild clean archive \

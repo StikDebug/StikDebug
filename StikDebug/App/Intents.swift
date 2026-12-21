@@ -219,6 +219,32 @@ struct KillProcessIntent: AppIntent {
     }
 }
 
+// MARK: - Signing Status Intent
+
+struct GetAppSigningStatusIntent: AppIntent {
+    static var title: LocalizedStringResource = "Get App Signing Status"
+    static var description = IntentDescription(
+        "Checks installed provisioning profiles and app entitlements and returns a JSON report.",
+        categoryName: "StikDebug"
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Bundle ID", description: "Exact bundle identifier shown in App Expiry.")
+    var bundleID: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Check signing status for \(\.$bundleID)")
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        let target = bundleID
+        let report = await Task.detached(priority: .userInitiated) {
+            SigningStatusReader.read(bundleID: target)
+        }.value
+        return .result(value: try report.json())
+    }
+}
+
 // MARK: - Shortcuts Provider
 
 struct StikDebugShortcuts: AppShortcutsProvider {
@@ -250,6 +276,12 @@ struct StikDebugShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Kill Process",
             systemImageName: "xmark.circle.fill"
+        )
+        AppShortcut(
+            intent: GetAppSigningStatusIntent(),
+            phrases: ["Check signing status with \(.applicationName)"],
+            shortTitle: "Signing Status",
+            systemImageName: "checkmark.shield"
         )
     }
 }
