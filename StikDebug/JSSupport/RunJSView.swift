@@ -7,7 +7,7 @@
 
 import SwiftUI
 import JavaScriptCore
-import idevice
+import StikCore
 
 typealias RemoteServerHandle = OpaquePointer
 typealias ScreenshotClientHandle = OpaquePointer
@@ -86,7 +86,7 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
             let response = handleJSContextSendDebugCommand(self.context, commandStr, self.debugProxy) ?? ""
             if commandStr.hasPrefix("vAttach;") {
                 self.didConfirmDetach = false
-                self.attachUnconfirmed = !JITEnableContext.isConfirmedDebugAttach(response)
+                self.attachUnconfirmed = !Debugger.confirmsAttach(response)
                 if self.attachUnconfirmed {
                     self.raiseException(DebugSessionFailure.attach.localizedDescription)
                 }
@@ -97,7 +97,8 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
         }
         
         var lastActivityUpdate: ContinuousClock.Instant?
-        let logFunction: @convention(block) (String) -> Void = { logStr in
+        let logFunction: @convention(block) (JSValue?) -> Void = { value in
+            let logStr = value?.toString() ?? ""
             guard !self.checkForInterruption() else { return }
             if let onOutput, let preview = Self.activityPreview(logStr) {
                 self.activityOutput = preview
@@ -133,12 +134,11 @@ final class RunJSViewModel: ObservableObject, Identifiable, @unchecked Sendable 
 
         context = JSContext()
         context?.setObject(resumeAppFunction, forKeyedSubscript: "resume_app" as NSString)
-        context?.setObject(hasTXMFunction, forKeyedSubscript: "hasTXM" as NSString)
-        context?.setObject(getPidFunction, forKeyedSubscript: "get_pid" as NSString)
-        context?.setObject(sendCommandFunction, forKeyedSubscript: "send_command" as NSString)
-        context?.setObject(prepareMemoryRegionFunction, forKeyedSubscript: "prepare_memory_region" as NSString)
+        if let context {
+            Debugger.installBindings(in: context, pid: getPidFunction, send: sendCommandFunction,
+                                     prepare: prepareMemoryRegionFunction, hasTXM: hasTXMFunction, log: logFunction)
+        }
         context?.setObject(takeScreenshotFunction, forKeyedSubscript: "take_screenshot" as NSString)
-        context?.setObject(logFunction, forKeyedSubscript: "log" as NSString)
         
         let result = checkForInterruption() ? nil : context?.evaluateScript(scriptContent)
         let exception = context?.exception?.debugDescription

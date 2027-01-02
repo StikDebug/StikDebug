@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      stikjit_revision:
+        description: Optional full StikJIT commit SHA for integration testing
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -34,9 +39,16 @@ jobs:
         with:
           xcode-version: '27.1'
 
+      - name: Resolve StikCore once
+        env:
+          CANDIDATE: ${{ inputs.stikjit_revision }}
+        run: |
+          bash .github/scripts/stikcore.sh
+          xcodebuild -resolvePackageDependencies -project StikDebug.xcodeproj -scheme StikDebug
+
       - name: 3. Compile Project Archive
         run: |
-          xcodebuild clean archive \
+          xcodebuild clean archive -disableAutomaticPackageResolution \
             -project StikDebug.xcodeproj \
             -scheme "StikDebug" \
             -configuration Debug \
@@ -52,33 +64,27 @@ jobs:
 
       - name: 4. Package .app into .ipa
         run: |
-          cp -R build/StikDebug.xcarchive/Products/Applications/StikDebug.app .
           mkdir -p Payload
-          cp -R StikDebug.app Payload/
-          zip -r StikDebug.ipa Payload
-          rm -rf Payload StikDebug.app
+          cp -R build/StikDebug.xcarchive/Products/Applications/StikDebug.app Payload/
+          cp StikCore-revision.txt Payload/StikDebug.app/
+          ipa="StikDebug-${GITHUB_SHA::7}.ipa"
+          zip -qr "$ipa" Payload
+          echo "IPA=$ipa" >> "$GITHUB_ENV"
 
-      - name: 5. Name workflow artifact
-        id: artifact
-        if: env.UPLOAD_IPA == 'true'
-        run: |
-          file_name="StikDebug-${GITHUB_SHA::7}.ipa"
-          cp StikDebug.ipa "$file_name"
-          echo "file_name=$file_name" >> "$GITHUB_OUTPUT"
-
-      - name: 6. Store IPA as Workflow Artifact
+      - name: 5. Store IPA as Workflow Artifact
         if: env.UPLOAD_IPA == 'true'
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ steps.artifact.outputs.file_name }}
+          path: ${{ env.IPA }}
           archive: false
+          if-no-files-found: error
           retention-days: 90
 
       - name: Read version
         id: version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          version=$(xcodebuild -project StikDebug.xcodeproj -scheme StikDebug -showBuildSettings | awk -F ' = ' '/ MARKETING_VERSION = / { print $2; exit }')
+          version=$(xcodebuild -project StikDebug.xcodeproj -scheme StikDebug -disableAutomaticPackageResolution -showBuildSettings | awk -F ' = ' '/ MARKETING_VERSION = / { print $2; exit }')
           test -n "$version"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             test "${GITHUB_REF_NAME#v}" = "$version"
@@ -87,7 +93,7 @@ jobs:
 
       - name: Name release asset
         if: startsWith(github.ref, 'refs/tags/')
-        run: mv StikDebug.ipa StikDebug-${{ steps.version.outputs.version }}.ipa
+        run: mv "$IPA" StikDebug-${{ steps.version.outputs.version }}.ipa
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')

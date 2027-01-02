@@ -4,37 +4,17 @@
 //
 
 import Foundation
+import StikCore
 
-enum DeveloperDiskImage: String {
-    case iOSPersonalized = "Xcode_iOS_DDI_Personalized"
-    case iOSCryptex = "Xcode_iOS_DDI_Cryptex"
-    case tvOSPersonalized = "Xcode_tvOS_DDI_Personalized"
-    case tvOSCryptex = "Xcode_tvOS_DDI_Cryptex"
+typealias DeveloperDiskImage = DiskImage
 
+extension DiskImage {
     init(productType: String, majorVersion: Int, minorVersion: Int) throws {
-        let usesCryptex = majorVersion > 26 || (majorVersion == 26 && minorVersion >= 4)
-        if productType.hasPrefix("AppleTV") {
-            self = usesCryptex ? .tvOSCryptex : .tvOSPersonalized
-        } else if ["iPhone", "iPad", "iPod"].contains(where: { productType.hasPrefix($0) }) {
-            self = usesCryptex ? .iOSCryptex : .iOSPersonalized
-        } else {
+        let isTV = productType.hasPrefix("AppleTV")
+        guard isTV || ["iPhone", "iPad", "iPod"].contains(where: { productType.hasPrefix($0) }) else {
             throw DDIDownloadError.unsupportedDevice
         }
-    }
-
-    var isAppleTV: Bool {
-        self == .tvOSPersonalized || self == .tvOSCryptex
-    }
-
-    var usesCryptex: Bool {
-        self == .iOSCryptex || self == .tvOSCryptex
-    }
-
-    fileprivate var files: [(name: String, filename: String)] {
-        let common = [("Build Manifest", "BuildManifest.plist"), ("Image", "Image.dmg"),
-                      ("TrustCache", "Image.dmg.trustcache")]
-        return usesCryptex ? common + [("Cryptex Info", "Image.dmg.cryptex_info"),
-                                       ("Root Hash", "Image.dmg.root_hash")] : common
+        self.init(isTV: isTV, major: majorVersion, minor: minorVersion)
     }
 }
 
@@ -84,7 +64,7 @@ actor DeveloperDiskImageService {
         for image: DeveloperDiskImage, replace: Bool,
         progressHandler: ((Double, String) -> Void)?
     ) async throws -> URL {
-        let directory = directoryURL.appendingPathComponent(image.rawValue, isDirectory: true)
+        let directory = directoryURL.appendingPathComponent(image.directoryName, isDirectory: true)
         if replace {
             progressHandler?(0, String(localized: "Removing existing DDI files..."))
             if fileManager.fileExists(atPath: directory.path) {
@@ -98,23 +78,14 @@ actor DeveloperDiskImageService {
         }
         try migrateLegacyFiles(for: image, to: directory, discard: replace)
 
-        let files = image.files
+        let files = image.files(in: directory)
         let total = Double(files.count + 1)
         for (index, file) in files.enumerated() {
-            let destination = directory.appendingPathComponent(file.filename)
+            let destination = directory.appendingPathComponent(file.url.lastPathComponent)
             guard !fileManager.fileExists(atPath: destination.path) else { continue }
 
             progressHandler?(Double(index + 1) / total, String(localized: "Downloading \(file.name)..."))
-            let url = URL(string: "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/\(image.rawValue)/\(file.filename)")!
-            let (temporaryURL, response) = try await URLSession.shared.download(from: url)
-            defer { try? fileManager.removeItem(at: temporaryURL) }
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw DDIDownloadError.invalidResponse
-            }
-            guard (200..<300).contains(httpResponse.statusCode) else {
-                throw DDIDownloadError.badStatus(httpResponse.statusCode)
-            }
-            try fileManager.moveItem(at: temporaryURL, to: destination)
+            try await DiskImage.download(file.url, to: destination)
         }
         progressHandler?(1, String(localized: "DDI download complete."))
         return directory
@@ -124,18 +95,12 @@ actor DeveloperDiskImageService {
         let marker = directoryURL.appendingPathComponent("MountMethod")
         let defaults = UserDefaults.standard
         let method = defaults.string(forKey: "DDIMountMethod") ?? (try? String(contentsOf: marker, encoding: .utf8))
-        let legacyImage: DeveloperDiskImage
-        switch method {
-        case "cryptex": legacyImage = .iOSCryptex
-        case "personalized": legacyImage = .iOSPersonalized
-        default: return
-        }
-        guard image == legacyImage else { return }
+        guard !image.isAppleTV, method == (image.usesCryptex ? "cryptex" : "personalized") else { return }
 
-        for file in image.files {
-            let source = directoryURL.appendingPathComponent(file.filename)
+        for file in image.files(in: directory) {
+            let source = directoryURL.appendingPathComponent(file.url.lastPathComponent)
             guard fileManager.fileExists(atPath: source.path) else { continue }
-            let destination = directory.appendingPathComponent(file.filename)
+            let destination = directory.appendingPathComponent(file.url.lastPathComponent)
             if discard || fileManager.fileExists(atPath: destination.path) {
                 try fileManager.removeItem(at: source)
             } else {
@@ -153,8 +118,6 @@ enum DDIDownloadError: LocalizedError {
     case unsupportedDevice
     case invalidDeviceVersion
     case connectToTarget
-    case invalidResponse
-    case badStatus(Int)
 
     var errorDescription: String? {
         switch self {
@@ -164,10 +127,6 @@ enum DDIDownloadError: LocalizedError {
             return "Could not determine the target device's OS version."
         case .connectToTarget:
             return "Connect to the target device before downloading its developer disk image."
-        case .invalidResponse:
-            return "The DDI server returned an invalid response."
-        case .badStatus(let statusCode):
-            return "The DDI server returned HTTP \(statusCode)."
         }
     }
 }

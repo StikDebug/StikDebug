@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import StikCore
 
 struct ScriptResource {
     let resourceName: String
@@ -135,15 +136,26 @@ enum ScriptStore {
         return fileName
     }
 
+    private static func bundledURL(for resource: ScriptResource) -> URL? {
+        Debugger.scriptURL(named: resource.resourceName)
+            ?? Bundle.main.url(forResource: resource.resourceName, withExtension: "js")
+    }
+
     private static func ensureBundledScripts(in directory: URL, fileManager: FileManager) throws {
         for resource in bundledResources {
-            guard let bundleURL = Bundle.main.url(forResource: resource.resourceName, withExtension: "js") else {
+            guard let bundleURL = bundledURL(for: resource) else {
                 continue
             }
 
             let destination = directory.appendingPathComponent(resource.fileName)
             if !fileManager.fileExists(atPath: destination.path) {
-                try fileManager.copyItem(at: bundleURL, to: destination)
+                if resource.resourceName == "universal" {
+                    let source = try String(contentsOf: bundleURL, encoding: .utf8)
+                    try source.replacingOccurrences(of: "let logLevel = LOG_INFO;", with: "let logLevel = LOG_VERBOSE;")
+                        .write(to: destination, atomically: true, encoding: .utf8)
+                } else {
+                    try fileManager.copyItem(at: bundleURL, to: destination)
+                }
             }
         }
     }
@@ -177,7 +189,7 @@ enum ScriptStore {
             return (data, resource.fileName)
         }
 
-        guard let bundleURL = Bundle.main.url(forResource: resource.resourceName, withExtension: "js"),
+        guard let bundleURL = bundledURL(for: resource),
               let data = try? Data(contentsOf: bundleURL) else {
             return nil
         }

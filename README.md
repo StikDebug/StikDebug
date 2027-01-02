@@ -125,6 +125,16 @@ StikDebug enables **JIT** for sideloaded apps on iOS 17.4+ without needing a com
 
 After install, follow the JIT setup steps above (pairing import, etc.).
 
+### StikCore source and local development
+
+The app links the static `StikCore` product from [StikJIT](https://github.com/StikDebug/StikJIT) through Swift Package Manager. Use an arm64 iOS device. The package supplies the idevice module, archive, and the universal and legacy scripts. App-specific scripts stay in `StikDebug/Scripts`.
+
+Actions builds use the latest stable numeric StikJIT tag. The build summary and `StikCore-revision.txt` inside the IPA record the tag and commit. To test a candidate before tagging it, run **Build Debug IPA** on a branch with the full `stikjit_revision` SHA.
+
+For local development, add `StikDebug.xcodeproj` and a local StikJIT checkout to the same Xcode workspace. Open the standalone project to return to the tagged dependency. In a disposable checkout, `bash .github/scripts/stikcore.sh ../StikJIT` applies the CI override to the project and lockfile.
+
+StikCore is distributed as MPL-2.0 source. Keep the license and make the exact corresponding source and modifications available with distributed builds. StikDebug-specific changes remain under this repository's AGPL terms.
+
 ## Contributing
 
 Thank you for your interest in contributing to this project. Contributions of all kinds are welcome.

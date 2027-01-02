@@ -8,7 +8,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import idevice
+import StikCore
 
 // MARK: - Device Info Manager
 

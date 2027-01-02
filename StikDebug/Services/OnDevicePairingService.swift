@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import Network
 import UIKit
-import idevice
+import StikCore
 
 enum OnDevicePairingPhase: Equatable {
     case idle

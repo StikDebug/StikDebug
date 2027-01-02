@@ -6,9 +6,8 @@
 //
 
 import Foundation
-import idevice
+import StikCore
 import Darwin
-import Network
 
 final class RemotePairingPortResolver {
     static let fallback: UInt16 = 49152
@@ -29,15 +28,6 @@ final class RemotePairingPortResolver {
         stateLock.unlock()
         NSLog("[StikDebug] Remote Pairing selected endpoint: %@", endpoint)
     }
-
-    private let discoveryQueue = DispatchQueue(label: "com.stik.remotePairingDiscovery")
-    private let completion = DispatchSemaphore(value: 0)
-    private var browser: NWBrowser?
-    private var connection: NWConnection?
-    private var selectedService: NWEndpoint?
-    private var selectedLoopback = false
-    private var resolvedPort: UInt16?
-    private var finished = false
 
     static func resolve(targetIPAddress: String = DeviceConnectionContext.targetIPAddress,
                         portOverride: String? = nil, timeout: TimeInterval = 5) -> UInt16 {
@@ -69,93 +59,11 @@ final class RemotePairingPortResolver {
             let port = UInt16(bigEndian: peer.sin_port)
             return port == 0 ? (fallback, "Fallback") : (port, "Bonjour")
         }
-        let worker = RemotePairingPortResolver()
-        worker.discoveryQueue.async {
-            worker.startDiscovery()
+        if let port = Debugger.discoverPort(timeout: timeout) {
+            return (port, "Bonjour")
         }
-        _ = worker.completion.wait(timeout: .now() + timeout)
-        return worker.discoveryQueue.sync {
-            worker.finishDiscovery()
-            if let port = worker.resolvedPort {
-                return (port, "Bonjour")
-            }
-            return (fallback, "Fallback")
-        }
+        return (fallback, "Fallback")
     }
-
-    private static func preferredCandidate(
-        from candidates: [(endpoint: NWEndpoint, isLoopback: Bool)]
-    ) -> (endpoint: NWEndpoint, isLoopback: Bool)? {
-        candidates.first(where: { $0.isLoopback }) ?? candidates.first
-    }
-
-    private func startDiscovery() {
-        guard !finished else { return }
-        let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = true
-        let browser = NWBrowser(
-            for: .bonjour(type: "_remotepairing._tcp", domain: "local."),
-            using: parameters
-        )
-        self.browser = browser
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self, !self.finished else { return }
-            let candidates = results.compactMap { result -> (endpoint: NWEndpoint, isLoopback: Bool)? in
-                guard case .service = result.endpoint else { return nil }
-                let isLoopback = result.interfaces.contains { $0.name.hasPrefix("lo") }
-                return (result.endpoint, isLoopback)
-            }
-            guard let selected = Self.preferredCandidate(from: candidates),
-                  self.selectedService == nil || (!self.selectedLoopback && selected.isLoopback) else {
-                return
-            }
-            self.selectedService = selected.endpoint
-            self.selectedLoopback = selected.isLoopback
-            self.connection?.cancel()
-            let connection = NWConnection(to: selected.endpoint, using: parameters)
-            self.connection = connection
-            connection.pathUpdateHandler = { [weak self, weak connection] path in
-                guard let self, let connection, self.connection === connection, !self.finished else { return }
-                if path.status == .satisfied {
-                    self.recordResolvedPort(from: connection)
-                }
-            }
-            connection.stateUpdateHandler = { [weak self, weak connection] state in
-                guard let self, let connection, self.connection === connection, !self.finished else { return }
-                switch state {
-                case .ready, .waiting:
-                    self.recordResolvedPort(from: connection)
-                case .failed:
-                    self.finishDiscovery()
-                default:
-                    break
-                }
-            }
-            connection.start(queue: self.discoveryQueue)
-        }
-        browser.stateUpdateHandler = { [weak self] state in
-            if case .failed = state {
-                self?.finishDiscovery()
-            }
-        }
-        browser.start(queue: discoveryQueue)
-    }
-
-    private func recordResolvedPort(from connection: NWConnection) {
-        guard case .hostPort(_, let port) = connection.currentPath?.remoteEndpoint,
-              port.rawValue != 0 else { return }
-        resolvedPort = port.rawValue
-        finishDiscovery()
-    }
-
-    private func finishDiscovery() {
-        guard !finished else { return }
-        finished = true
-        browser?.cancel()
-        connection?.cancel()
-        completion.signal()
-    }
-
 }
 
 struct PairingPlacementTarget: Sendable {
@@ -348,22 +256,9 @@ final class JITEnableContext {
         )
     }
 
-    private func nsString(from cString: UnsafePointer<CChar>?, fallback: String) -> String {
-        guard let cString, let string = String(validatingUTF8: cString) else {
-            return fallback
-        }
-        return string
-    }
-
     private func error(from ffiError: UnsafeMutablePointer<IdeviceFfiError>?, fallback: String) -> NSError {
-        guard let ffiError else {
-            return makeError(fallback)
-        }
-        let detail = nsString(from: ffiError.pointee.message, fallback: fallback)
-        let message = detail == fallback ? fallback : "\(fallback): \(detail)"
-        let error = makeError(message, code: Int(ffiError.pointee.code))
-        idevice_error_free(ffiError)
-        return error
+        let detail = Debugger.consumeError(ffiError, fallback: fallback)
+        return makeError(detail.message, code: detail.code)
     }
 
     private func routeLog(_ message: String) {
@@ -388,20 +283,11 @@ final class JITEnableContext {
             throw makeError("Pairing file not found.", code: -17)
         }
 
-        var pairingFile: OpaquePointer?
-        let ffiError = pairingFileURL.path.withCString { path in
-            rp_pairing_file_read(path, &pairingFile)
+        do {
+            return try Debugger.openPairingFile(pairingFileURL.path)
+        } catch {
+            throw debuggerError(error)
         }
-
-        if let ffiError {
-            throw error(from: ffiError, fallback: "Failed to read pairing file!")
-        }
-
-        guard let pairingFile else {
-            throw makeError("Failed to read pairing file!", code: -17)
-        }
-
-        return pairingFile
     }
 
     private func createTunnel(hostname: String, target: PairingPlacementTarget? = nil,
@@ -420,54 +306,21 @@ final class JITEnableContext {
         if let target {
             address = try PairedDeviceDiscovery(address: target.address).resolve()
         } else {
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            let parseResult = deviceIP.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
-            guard parseResult == 1 else {
-                throw ConnectionDiagnostics.annotate(makeError("Failed to parse target IP address.", code: -18), stage: .targetAddress, targetIP: deviceIP)
-            }
             let port = RemotePairingPortResolver.resolve(targetIPAddress: deviceIP, portOverride: configuration.portOverride)
             remotePairingPort = port
-            addr.sin_port = port.bigEndian
-            address = withUnsafeBytes(of: &addr) { Data($0) }
-        }
-
-        var socketAddress = sockaddr_storage()
-        guard address.count <= MemoryLayout<sockaddr_storage>.size else {
-            throw makeError("Invalid target network address.", code: -18)
-        }
-        withUnsafeMutableBytes(of: &socketAddress) { _ = address.copyBytes(to: $0) }
-        var tunnel = TunnelHandles()
-        let ffiError = (target?.hostname ?? hostname).withCString { hostname in
-            withUnsafePointer(to: &socketAddress) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    tunnel_create_rppairing(
-                        $0,
-                        socklen_t(address.count),
-                        hostname,
-                        pairingFile,
-                        nil,
-                        nil,
-                        &tunnel.adapter,
-                        &tunnel.handshake
-                    )
-                }
+            do {
+                address = try Debugger.socketAddress(for: deviceIP, port: port)
+            } catch {
+                throw ConnectionDiagnostics.annotate(makeError("Failed to parse target IP address.", code: -18), stage: .targetAddress, targetIP: deviceIP)
             }
         }
 
-        if let ffiError {
-            tunnel.free()
-            throw ConnectionDiagnostics.annotate(error(from: ffiError, fallback: "Failed to create tunnel"), stage: .tunnel, targetIP: deviceIP, port: remotePairingPort)
+        do {
+            let handles = try Debugger.createTunnel(address: address, hostname: target?.hostname ?? hostname, pairing: pairingFile)
+            return TunnelHandles(adapter: handles.adapter, handshake: handles.handshake)
+        } catch {
+            throw ConnectionDiagnostics.annotate(debuggerError(error), stage: .tunnel, targetIP: deviceIP, port: remotePairingPort)
         }
-
-        guard tunnel.adapter != nil, tunnel.handshake != nil else {
-            var incompleteTunnel = tunnel
-            incompleteTunnel.free()
-            throw makeError("Tunnel was created without valid handles")
-        }
-
-        return tunnel
     }
 
     private func openLocalTunnel(hostname: String, configuration: DeviceConnectionContext.Configuration) throws -> TunnelHandles {
@@ -589,173 +442,20 @@ final class JITEnableContext {
         return try body(adapter, handshake)
     }
 
-    private struct DebugSession {
-        var remoteServer: OpaquePointer?
-        var debugProxy: OpaquePointer?
-
-        mutating func free() {
-            if let debugProxy {
-                debug_proxy_free(debugProxy)
-                self.debugProxy = nil
-            }
-            if let remoteServer {
-                remote_server_free(remoteServer)
-                self.remoteServer = nil
-            }
-        }
-    }
-
-    private final class DebugHeartbeatKeepAlive {
-        private static let defaultInterval: UInt64 = 2
-        private static let maxInterval: UInt64 = 3
-
-        private let queue = DispatchQueue(label: "com.stikdebug.debug-heartbeat", qos: .utility)
-        private let stateLock = NSLock()
-        private let startupSemaphore = DispatchSemaphore(value: 0)
-        private let stoppedSemaphore = DispatchSemaphore(value: 0)
-        private let logger: LogFunc?
-        private let makeClient: () throws -> (client: OpaquePointer, tunnel: TunnelHandles)
-        private let errorBuilder: (UnsafeMutablePointer<IdeviceFfiError>?, String) -> NSError
-        private var startupError: NSError?
-        private var client: OpaquePointer?
-        private var tunnel: TunnelHandles?
-        private var stopRequested = false
-
-        init(
-            logger: LogFunc?,
-            makeClient: @escaping () throws -> (client: OpaquePointer, tunnel: TunnelHandles),
-            errorBuilder: @escaping (UnsafeMutablePointer<IdeviceFfiError>?, String) -> NSError
-        ) {
-            self.logger = logger
-            self.makeClient = makeClient
-            self.errorBuilder = errorBuilder
-        }
-
-        func start() throws {
-            startupError = nil
-            queue.async { [weak self] in
-                self?.run()
-            }
-
-            startupSemaphore.wait()
-            if let startupError {
-                throw startupError
-            }
-        }
-
-        func stop() {
-            stateLock.lock()
-            stopRequested = true
-            stateLock.unlock()
-            _ = stoppedSemaphore.wait(timeout: .now() + .seconds(Int(Self.maxInterval + 1)))
-        }
-
-        private func shouldStop() -> Bool {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return stopRequested
-        }
-
-        private func log(_ message: String) {
-            logger?(message)
-        }
-
-        private func run() {
-            do {
-                let resources = try makeClient()
-                client = resources.client
-                tunnel = resources.tunnel
-                startupError = nil
-            } catch let error as NSError {
-                startupError = error
-                startupSemaphore.signal()
-                stoppedSemaphore.signal()
-                return
-            }
-
-            defer {
-                if let client {
-                    heartbeat_client_free(client)
-                    self.client = nil
-                }
-                if var tunnel = tunnel {
-                    tunnel.free()
-                    self.tunnel = nil
-                }
-                stoppedSemaphore.signal()
-            }
-
-            startupSemaphore.signal()
-
-            var interval = Self.defaultInterval
-
-            while !shouldStop(), let client {
-                var suggestedInterval: UInt64 = 0
-                let ffiError = heartbeat_get_marco(client, interval, &suggestedInterval)
-
-                if shouldStop() {
-                    break
-                }
-
-                if let ffiError {
-                    let heartbeatError = errorBuilder(ffiError, "Debug heartbeat failed")
-                    let description = heartbeatError.localizedDescription
-
-                    if description.contains("HeartbeatTimeout") {
-                        interval = Self.defaultInterval
-                        continue
-                    }
-
-                    if description.contains("HeartbeatSleepyTime") {
-                        log("Debug heartbeat stopped: device entered SleepyTime")
-                        break
-                    }
-
-                    log("Debug heartbeat warning: \(description)")
-                    interval = Self.defaultInterval
-                    continue
-                }
-
-                interval = min(max(suggestedInterval, 1), Self.maxInterval)
-
-                if let ffiError = heartbeat_send_polo(client) {
-                    let heartbeatError = errorBuilder(ffiError, "Failed to reply to heartbeat")
-                    log("Debug heartbeat warning: \(heartbeatError.localizedDescription)")
-                    interval = Self.defaultInterval
-                }
-            }
-        }
-    }
-
-    private func connectDebugSession(adapter: OpaquePointer, handshake: OpaquePointer) throws -> DebugSession {
-        var session = DebugSession()
-
-        if let ffiError = remote_server_connect_rsd(adapter, handshake, &session.remoteServer) {
-            throw error(from: ffiError, fallback: "Failed to connect remote server")
-        }
-
-        if let ffiError = debug_proxy_connect_rsd(adapter, handshake, &session.debugProxy) {
-            session.free()
-            throw error(from: ffiError, fallback: "Failed to connect debug proxy")
-        }
-
-        return session
-    }
-
     private func withConnectedDebugSession<T>(
-        configuration: DeviceConnectionContext.Configuration,
+        configuration: DeviceConnectionContext.Configuration, keepAlive: Bool, logger: LogFunc?,
         _ body: (OpaquePointer, OpaquePointer) throws -> T
     ) throws -> T {
-        try withFreshDebugTunnel(hostname: "StikDebugDebug", configuration: configuration) { adapter, handshake in
-            var session = try connectDebugSession(adapter: adapter, handshake: handshake)
-            defer { session.free() }
-
-            guard let remoteServer = session.remoteServer,
-                  let debugProxy = session.debugProxy else {
-                throw makeError("Debug session was not created")
-            }
-
-            return try body(remoteServer, debugProxy)
+        var tunnel = try openLocalTunnel(hostname: "StikDebugDebug", configuration: configuration)
+        guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
+            tunnel.free()
+            throw makeError("Tunnel is not connected")
+        }
+        do {
+            return try Debugger.withSession(owningAdapter: adapter, handshake: handshake,
+                                            keepAlive: keepAlive, log: { logger?($0) }, body)
+        } catch let error as StikJITError {
+            throw debuggerError(error)
         }
     }
 
@@ -794,128 +494,45 @@ final class JITEnableContext {
         return try body(processControl)
     }
 
-    private func connectHeartbeatKeepAlive(configuration: DeviceConnectionContext.Configuration,
-                                           logger: LogFunc?) throws -> DebugHeartbeatKeepAlive {
-        return DebugHeartbeatKeepAlive(
-            logger: logger,
-            makeClient: { [weak self] in
-                guard let self else {
-                    throw NSError(
-                        domain: "StikDebug",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "Debug heartbeat context is unavailable"]
-                    )
-                }
-
-                var tunnel = try self.openLocalTunnel(hostname: "StikDebugHeartbeat", configuration: configuration)
-                guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
-                    tunnel.free()
-                    throw self.makeError("Tunnel is not connected")
-                }
-
-                var heartbeatClient: OpaquePointer?
-                if let ffiError = heartbeat_connect_rsd(adapter, handshake, &heartbeatClient) {
-                    tunnel.free()
-                    throw self.error(from: ffiError, fallback: "Failed to connect debug heartbeat")
-                }
-
-                guard let heartbeatClient else {
-                    tunnel.free()
-                    throw self.makeError("Heartbeat client was not created")
-                }
-
-                return (client: heartbeatClient, tunnel: tunnel)
-            },
-            errorBuilder: { [weak self] ffiError, fallback in
-                self?.error(from: ffiError, fallback: fallback) ?? NSError(
-                    domain: "StikDebug",
-                    code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: fallback]
-                )
-            }
-        )
-    }
-
-    private func sendDebugCommand(_ command: String, debugProxy: OpaquePointer) throws -> String? {
-        guard let commandHandle = debugserver_command_new(command, nil, 0) else {
-            throw makeError("Failed to create debugserver command: \(command)")
+    func debuggerError(_ error: Error) -> NSError {
+        if case let StikJITError.device(code, _, message) = error {
+            return makeError(message, code: Int(code))
         }
-
-        var response: UnsafeMutablePointer<CChar>?
-        let ffiError = debug_proxy_send_command(debugProxy, commandHandle, &response)
-        debugserver_command_free(commandHandle)
-
-        if let ffiError {
-            if let response {
-                idevice_string_free(response)
-            }
-            throw error(from: ffiError, fallback: "Debugserver command failed: \(command)")
-        }
-
-        defer {
-            if let response {
-                idevice_string_free(response)
-            }
-        }
-
-        guard let response else { return nil }
-        return String(cString: response)
+        return makeError(error.localizedDescription)
     }
 
     private func runDebugServerCommand(
         pid: Int32,
         debugProxy: OpaquePointer,
         remoteServer: OpaquePointer,
-        configuration: DeviceConnectionContext.Configuration,
         logger: LogFunc?,
         callback: DebugAppCallback?
     ) throws {
-        debug_proxy_send_ack(debugProxy)
-        debug_proxy_send_ack(debugProxy)
-
-        do {
-            let response = try sendDebugCommand("QStartNoAckMode", debugProxy: debugProxy) ?? "<nil>"
-            emitLog("QStartNoAckMode result = \(response)", logger: logger)
-        } catch {
-            emitLog(error.localizedDescription, logger: logger)
+        Debugger.startNoAckMode(over: debugProxy) { result in
+            switch result {
+            case .success(let response):
+                emitLog("QStartNoAckMode result = \(response ?? "<nil>")", logger: logger)
+            case .failure(let error):
+                emitLog(error.localizedDescription, logger: logger)
+            }
         }
 
-        debug_proxy_set_ack_mode(debugProxy, 0)
-
         if let callback {
-            let keepAlive: DebugHeartbeatKeepAlive?
-            do {
-                let heartbeat = try connectHeartbeatKeepAlive(configuration: configuration, logger: logger)
-                try heartbeat.start()
-                keepAlive = heartbeat
-                emitLog("Debug heartbeat keepalive started", logger: logger)
-            } catch {
-                keepAlive = nil
-                emitLog("Warning: failed to start debug heartbeat keepalive: \(error.localizedDescription)", logger: logger)
-            }
-            defer {
-                keepAlive?.stop()
-                if keepAlive != nil {
-                    emitLog("Debug heartbeat keepalive stopped", logger: logger)
-                }
-            }
-
             let semaphore = DispatchSemaphore(value: 0)
             let didConfirmDetach = callback(pid, debugProxy, remoteServer, semaphore)
             semaphore.wait()
             if didConfirmDetach { return }
 
-            var breakByte: UInt8 = 0x03
-            if let ffiError = debug_proxy_send_raw(debugProxy, &breakByte, 1) {
-                emitLog(error(from: ffiError, fallback: "Failed to interrupt target").localizedDescription, logger: logger)
-            }
-            usleep(500)
-        } else {
-            let attachCommand = "vAttach;\(String(UInt32(pid), radix: 16))"
             do {
-                let response = try sendDebugCommand(attachCommand, debugProxy: debugProxy)
-                emitLog("Attach response: \(response ?? "<nil>")", logger: logger)
-                guard Self.isConfirmedDebugAttach(response) else { throw DebugSessionFailure.attach }
+                try Debugger.interrupt(over: debugProxy)
+            } catch {
+                emitLog(error.localizedDescription, logger: logger)
+            }
+        } else {
+            do {
+                try Debugger.attach(pid: pid, over: debugProxy) { response in
+                    emitLog("Attach response: \(response ?? "<nil>")", logger: logger)
+                }
             } catch {
                 emitLog(error.localizedDescription, logger: logger)
                 throw DebugSessionFailure.attach
@@ -923,21 +540,13 @@ final class JITEnableContext {
         }
 
         do {
-            let response = try sendDebugCommand("D", debugProxy: debugProxy)
-            emitLog("Detach response: \(response ?? "<nil>")", logger: logger)
-            guard response == "OK" else { throw DebugSessionFailure.detach }
+            try Debugger.detach(over: debugProxy) { response in
+                emitLog("Detach response: \(response ?? "<nil>")", logger: logger)
+            }
         } catch {
             emitLog(error.localizedDescription, logger: logger)
             throw DebugSessionFailure.detach
         }
-    }
-
-    static func isConfirmedDebugAttach(_ response: String?) -> Bool {
-        guard let response else { return false }
-        if response == "OK" { return true }
-        guard let kind = response.first, kind == "S" || kind == "T" else { return false }
-        let signal = response.dropFirst().prefix(2)
-        return signal.count == 2 && UInt8(signal, radix: 16) != nil
     }
 
     func debugApp(withBundleID bundleID: String, configuration: DeviceConnectionContext.Configuration = .init(),
@@ -1123,13 +732,12 @@ final class JITEnableContext {
         callback: DebugAppCallback?,
         pidProvider: (OpaquePointer) throws -> Int32
     ) throws {
-        try withConnectedDebugSession(configuration: configuration) { remoteServer, debugProxy in
+        try withConnectedDebugSession(configuration: configuration, keepAlive: callback != nil, logger: logger) { remoteServer, debugProxy in
             let pid = try pidProvider(remoteServer)
             try runDebugServerCommand(
                 pid: pid,
                 debugProxy: debugProxy,
                 remoteServer: remoteServer,
-                configuration: configuration,
                 logger: logger,
                 callback: callback
             )

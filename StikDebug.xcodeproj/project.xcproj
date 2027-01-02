@@ -16,6 +16,13 @@
   "packages": [
     {
       "kind": "remote",
+      "repository": "https://github.com/StikDebug/StikJIT.git",
+      "version": {
+        "up-to-next-major-version": "2.0.2",
+      },
+    },
+    {
+      "kind": "remote",
       "repository": "https://github.com/mchakravarty/CodeEditorView",
       "version": {
         "up-to-next-major-version": "0.15.4",
@@ -93,6 +100,11 @@
       ],
       "package-product-members": [
         {
+          "package": "StikJIT",
+          "product-name": "StikCore",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+        {
           "package": "CodeEditorView",
           "product-name": "CodeEditorView",
           "build-phase": { "build-phase": "frameworks" },
@@ -115,10 +127,6 @@
         "ENABLE_PREVIEWS": "YES",
         "FRAMEWORK_SEARCH_PATHS": "$(inherited)",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "HEADER_SEARCH_PATHS": [
-          "$(inherited)",
-          "$(PROJECT_DIR)/StikDebug/idevice",
-        ],
         "INFOPLIST_FILE": "StikDebug/Info.plist",
         "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption": "NO",
         "INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace": "YES",
@@ -139,10 +147,6 @@
         "IPHONEOS_DEPLOYMENT_TARGET": "17.4",
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/Frameworks",
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "@executable_path/../Frameworks",
-        "LIBRARY_SEARCH_PATHS": [
-          "$(inherited)",
-          "$(PROJECT_DIR)/StikDebug/idevice",
-        ],
         "MACOSX_DEPLOYMENT_TARGET": "15.1",
         "PRODUCT_BUNDLE_IDENTIFIER": "$(STIKDEBUG_BUNDLE_IDENTIFIER)",
         "PRODUCT_NAME": "$(TARGET_NAME)",
@@ -152,7 +156,6 @@
         "SUPPORTS_MACCATALYST": "NO",
         "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO",
         "SWIFT_EMIT_LOC_STRINGS": "YES",
-        "SWIFT_INCLUDE_PATHS": "$(inherited) $(PROJECT_DIR)/StikDebug/idevice",
         "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2",
